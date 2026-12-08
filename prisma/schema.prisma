@@ -34,8 +34,6 @@ model User {
   fullName         String
   role             String    @default("MIDWIFE") // ADMIN, MIDWIFE, SUPERVISOR, RESEARCHER
   active           Boolean   @default(true)
-  failedLoginCount Int       @default(0)
-  lockedUntil      DateTime?
   facilityId       Int?
   facility         Facility? @relation(fields: [facilityId], references: [id])
   createdAt        DateTime  @default(now())

@@ -29,7 +29,7 @@ normal use. **Medium** means it is wrong under specific conditions or is an oper
 End-to-end checks that were run (production build, sandbox SMS mode):
 
 - A forged session cookie, an unsigned `{"role":"ADMIN"}` payload, and the old `admin/admin123` login are all rejected.
-- A DB user logs in with a bcrypt hash. Five wrong passwords lock the account, and the sixth attempt gets `429`.
+- A DB user logs in with a bcrypt hash.
 - A RESEARCHER gets `403` on `/api/mothers` and on appointment changes, `200` on the de-identified export, and pages redirect to `/reports`. The export contains no names or phone numbers.
 - Enrolling with an Ethiopian-calendar LMP (Hamle 1 2018 EC) gives EDD 2027-04-14. The arm is assigned server-side (a `studyArm` sent by the client is ignored), and only future WHO contacts are created.
 - Enrolment is refused (`400`) when consent is not confirmed, when dates are missing (previously these defaulted silently to Meskerem 1 2017), when the LMP is in the future, or when the EDD is more than 2 weeks in the past.
@@ -57,7 +57,7 @@ itself. The code paths are the same as `next start`, but see §6 for the build-t
 | A2 | Critical | The signing secret fell back to `CRON_SECRET` and then to the hard-coded string `"mnh-clinical-session-key"`. | Even with A1 fixed, tokens could be minted by anyone who read the source. | `SESSION_SECRET` (≥ 32 chars) is mandatory. If it is missing, middleware returns 503 rather than falling back. |
 | A3 | Critical | `admin` / `admin123` worked whenever `CLINICAL_ADMIN_PASSWORD` was unset. | Default credentials on a public URL (Deployment Protection is off). | Bootstrap admin exists only while `CLINICAL_ADMIN_PASSWORD` (≥ 12 chars) is set. It is meant for first setup only; real accounts come from `npm run user:create`. |
 | A4 | Critical | Passwords were stored and compared in **plaintext** (`user.password === password`). | A DB leak or log exposes every credential. | bcrypt (cost 12) in `lib/auth/password.ts`. Plaintext values in the DB can **never** match, so legacy users must be re-issued passwords (§6 step 5). A dummy hash comparison on unknown usernames keeps timing uniform. |
-| A5 | High | No rate limiting or lockout. | Online password guessing. | 5 failures lock the account for 15 minutes (`failedLoginCount`, `lockedUntil`). |
+| A5 | Medium | No rate limiting or lockout. | Online password guessing. | **Deliberately no account lockout:** with a single researcher, a lockout would let anyone who knows the username lock the only account. Guessing is slowed by bcrypt (cost 12, roughly 4 attempts/s per function instance), so the defence is a long password (16+ characters or a passphrase). |
 | A6 | Critical | No roles were enforced. The `role` field existed but nothing checked it. | A RESEARCHER account could read PII, edit clinical data and delete participants. | `lib/auth/permissions.ts` maps permission → roles. Every route calls `requirePermission`, and middleware restricts RESEARCHER to `/reports`, `/dashboard`, `/api/reports/*`. The nav hides links the role cannot use. |
 | A7 | Critical | `/api/cron/scheduler` was public unless `CRON_SECRET` happened to be set. | Anyone could trigger mass SMS sends (cost, patient harassment). | `CRON_SECRET` (≥ 16 chars) is **required**. Without it the endpoint refuses. Comparison is constant-time. |
 | A8 | Critical | The inbound SMS webhook was unauthenticated. It returned `participantId` and treated **any message containing "STOP"** as an opt-out. | Anyone could opt out any participant, and probe which phone numbers belong to enrolled women (a pregnancy-status leak). "Don't stop sending" would opt the woman out. | Shared secret (`AFROMESSAGE_WEBHOOK_SECRET`) in a header or `?secret=`. The response is identical whatever the number. Keyword matching is whole-message only (STOP, STOPALL, UNSUBSCRIBE, QUIT, CANCEL, አቁም, ይቁም). |
@@ -190,7 +190,7 @@ one `ongoing` pregnancy per participant (partial unique index).
 
 ### 3.7 User session / account (implicit before, now modelled)
 
-`active` (boolean) × lockout (`failedLoginCount`, `lockedUntil`). A session is valid only while
+`active` (boolean). A session is valid only while
 the signature verifies, `exp` has not passed, **and** the DB user is still active with an allowed
 role. That last check happens on every API call, not just at login.
 
@@ -336,7 +336,7 @@ access.
 | Item | Why it's open | Suggested fix |
 |---|---|---|
 | **Possible duplicate on gateway timeout** | If AfroMessage accepts a message but the response times out, the row is marked failed or retryable and could be resent. | Use AfroMessage's idempotency or reference field if available, or don't auto-retry timeouts (treat them like stale `sending`). |
-| Login rate limiting is per-account lockout only | No per-IP limit. With a single user, someone who knows the username can lock the only account out for 15 minutes at a time. Recovery: wait, or `npm run user:create -- --reset`. | Add IP-based limiting (Vercel KV / Upstash) once available. |
+| No login rate limiting | Lockout was removed on purpose (single researcher). Online guessing is limited only by bcrypt cost and password strength. | Use a long password. If wanted later, add per-IP limiting (Vercel KV / Upstash), which slows attackers without locking out the researcher. |
 | DOM-walking i18n translator | Mutates rendered text at runtime, which can mistranslate clinical values and fights React. | Move to message catalogs (`next-intl`). |
 | `messages/new` UI lacks GA/PNC window fields | Templates created in the UI have no targeting window, so they rely on defaults. | Add the fields to the form and contract. |
 | `ParticipantActions.tsx` is unused | Dead code. Its body shape was aligned with the contract but it is not rendered. | Delete or wire up. |

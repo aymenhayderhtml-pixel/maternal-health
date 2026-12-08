@@ -6,8 +6,6 @@ import { homePathFor } from "@/lib/auth/permissions";
 
 export const dynamic = "force-dynamic";
 
-const MAX_FAILED_ATTEMPTS = 5;
-const LOCKOUT_MINUTES = 15;
 const BOOTSTRAP_USERNAME = "admin";
 const INVALID = "Invalid username or password.";
 
@@ -37,32 +35,11 @@ export async function POST(request: Request) {
         await burnPasswordCheck(password);
         return NextResponse.json({ error: INVALID }, { status: 401 });
       }
-      if (user.lockedUntil && user.lockedUntil > new Date()) {
-        return NextResponse.json(
-          { error: "Too many failed attempts. Try again in a few minutes." },
-          { status: 429 }
-        );
-      }
+      // No account lockout: the study has a single researcher, and locking the only
+      // account would let anyone who knows the username deny access. Guessing is
+      // slowed by bcrypt (cost 12); use a long password.
       if (await verifyPassword(password, user.password)) {
         authenticated = { uid: user.id, username: user.username, role: user.role };
-        if (user.failedLoginCount > 0 || user.lockedUntil) {
-          await prisma.user.update({
-            where: { id: user.id },
-            data: { failedLoginCount: 0, lockedUntil: null },
-          });
-        }
-      } else {
-        const failures = user.failedLoginCount + 1;
-        await prisma.user.update({
-          where: { id: user.id },
-          data: {
-            failedLoginCount: failures >= MAX_FAILED_ATTEMPTS ? 0 : failures,
-            lockedUntil:
-              failures >= MAX_FAILED_ATTEMPTS
-                ? new Date(Date.now() + LOCKOUT_MINUTES * 60 * 1000)
-                : user.lockedUntil,
-          },
-        });
       }
     } else {
       // Bootstrap admin exists only while CLINICAL_ADMIN_PASSWORD is configured, and

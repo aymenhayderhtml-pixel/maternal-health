@@ -85,9 +85,7 @@ ALTER TABLE "DeliveryEvent" DROP CONSTRAINT "DeliveryEvent_outboxId_fkey";
 ALTER TABLE "OptOut" DROP CONSTRAINT "OptOut_participantId_fkey";
 
 -- AlterTable
-ALTER TABLE "User" ADD COLUMN     "active" BOOLEAN NOT NULL DEFAULT true,
-ADD COLUMN     "failedLoginCount" INTEGER NOT NULL DEFAULT 0,
-ADD COLUMN     "lockedUntil" TIMESTAMP(3);
+ALTER TABLE "User" ADD COLUMN     "active" BOOLEAN NOT NULL DEFAULT true;
 
 -- AlterTable
 ALTER TABLE "Participant" ADD COLUMN     "consentMethod" TEXT,

@@ -38,7 +38,7 @@ async function main() {
     if (existing && !reset) throw new Error(`User "${username}" exists. Pass --reset to change the password/role.`);
     await prisma.user.upsert({
       where: { username },
-      update: { password: hash, role, email, fullName, active: true, failedLoginCount: 0, lockedUntil: null },
+      update: { password: hash, role, email, fullName, active: true },
       create: { username, email, fullName, role, password: hash, facilityId: facility?.id ?? null },
     });
     console.log(`${existing ? "Updated" : "Created"} ${role} user "${username}".`);
