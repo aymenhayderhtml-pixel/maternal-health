@@ -20,7 +20,7 @@ normal use. **Medium** means it is wrong under specific conditions or is an oper
 | Check | Result |
 |---|---|
 | `npm run typecheck` (`tsc --noEmit`) | clean |
-| `npm test` (vitest) | 41 / 41 pass: calendar, EAT time helpers, sessions, state machines, indicators |
+| `npm test` (vitest) | 44 / 44 pass: calendar, EAT time helpers, send windows, sessions, state machines, indicators |
 | `npm run build:no-migrate` (`next build`, Next 15.5) | succeeds |
 | Migration on a **fresh** database (`migrate deploy` + `seed` ×2) | applies cleanly; seed is idempotent |
 | Migration on a **legacy** database, created with the old schema via `db push` and loaded with deliberately dirty data (duplicate template variants, two primary phones, free-text pregnancy outcome) | `migrate resolve --applied 0_baseline` then `migrate deploy` succeeds; duplicates merged, outcome text kept in `outcomeNote`, every CHECK constraint validated |
