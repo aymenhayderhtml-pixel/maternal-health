@@ -20,7 +20,7 @@ export function SyncSchedulerTrigger() {
       const data = await res.json();
       setMessage(
         res.ok
-          ? data.message || `Planned ${data.planned ?? 0}, dispatched ${data.dispatched ?? 0} messages.`
+          ? data.message || [`Planned ${data.planned ?? 0}, dispatched ${data.dispatched ?? 0} messages.`, ...(data.warnings ?? [])].join(" ")
           : data.error || "Scheduler run failed."
       );
       router.refresh();

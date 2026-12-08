@@ -15,7 +15,7 @@ export function SyncSchedulerButton() {
     try {
       const res = await fetch("/api/activity", { method: "POST" });
       const data = await res.json();
-      setMsg(res.ok ? `Dispatched ${data.dispatched || 0} SMS (${data.planned || 0} planned)` : data.error || "Sync failed");
+      setMsg(res.ok ? [`Dispatched ${data.dispatched || 0} SMS (${data.planned || 0} planned)`, ...(data.warnings ?? [])].join(" ") : data.error || "Sync failed");
       router.refresh();
       setTimeout(() => setMsg(null), 4000);
     } catch {

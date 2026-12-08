@@ -8,6 +8,9 @@ export const prisma =
     log: process.env.NODE_ENV === "development" ? ["warn", "error"] : ["error"],
   });
 
-if (process.env.NODE_ENV !== "production") globalForPrisma.prisma = prisma;
+// Reuse one client per runtime instance (dev hot-reload and warm serverless
+// invocations alike). Connection limits on Vercel are handled by the pooled
+// DATABASE_URL (?pgbouncer=true&connection_limit=1).
+globalForPrisma.prisma = prisma;
 
 export default prisma;

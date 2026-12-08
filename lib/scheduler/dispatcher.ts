@@ -10,7 +10,7 @@ import { missedCutoff } from "@/lib/domain/appointments";
 import { completeFollowUp } from "@/lib/domain/clinicalActions";
 import { HALTED_PARTICIPANT_STATUSES } from "@/lib/domain/stateMachines";
 import { transitionOutbox } from "@/lib/domain/transitions";
-import { nextSendWindow } from "./sendWindow";
+import { isInSendWindow, nextSendWindow } from "./sendWindow";
 
 export { getNextSendWindow, nextSendWindow } from "./sendWindow";
 
@@ -46,6 +46,8 @@ export interface DispatchMessagesResult {
   staleRecovered: number;
   /** True when the time budget ran out before the queue was drained. */
   truncated: boolean;
+  /** True when the run happened outside the EAT send windows, so nothing was sent. */
+  outsideSendWindow: boolean;
 }
 
 type ApprovedTemplate = Prisma.MessageTemplateGetPayload<{ include: { variants: true } }>;
@@ -401,8 +403,16 @@ export async function dispatchPendingMessages(
     cancelled: 0,
     staleRecovered: 0,
     truncated: false,
+    outsideSendWindow: false,
   };
   if (mode === "disabled") return result;
+  // Automated messages only go out inside the send windows, whoever triggers the
+  // run (Vercel cron, an external pinger, or the manual Sync button at night).
+  // Staff-initiated single sends (sendOutboxNow) are not affected.
+  if (!isInSendWindow(opts.asOf ?? new Date())) {
+    result.outsideSendWindow = true;
+    return result;
+  }
 
   const started = Date.now();
   const budgetMs = opts.budgetMs ?? 45_000;

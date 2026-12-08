@@ -6,8 +6,8 @@ This document goes with the `fix/security-integrity-hardening` pull request. It 
 2. the **state machines** the app relied on implicitly, now written down and enforced (§3);
 3. the **invariants** the app relied on but never enforced, and where each is enforced now (§4);
 4. **protocol decisions** that need the study team's sign-off (§5);
-5. a **deployment and migration runbook** for the existing Vercel and Postgres setup (§6–§8);
-6. what is **still open** (§9).
+5. how the **Vercel and database constraints** are handled, plus a **deployment runbook** (§6–§9);
+6. what is **still open** (§10).
 
 Severity labels: **Critical** means an outsider can read or alter patient data, or the study's
 results are invalid. **High** means data corruption or wrong clinical or research output during
@@ -43,7 +43,7 @@ End-to-end checks that were run (production build, sandbox SMS mode):
 - Error responses no longer leak internal messages.
 
 Not verified: real AfroMessage sends (no credentials), and behaviour on Vercel's runtime
-itself. The code paths are the same as `next start`, but see §6 for the build-time migration step.
+itself. The code paths are the same as `next start`, but see §7 for the build-time migration step.
 
 ---
 
@@ -56,7 +56,7 @@ itself. The code paths are the same as `next start`, but see §6 for the build-t
 | A1 | Critical | `middleware.ts` only checked that the `mnh_session` cookie **contained a dot**. The signature was never verified anywhere. | Anyone could set `mnh_session=a.b` and get full access to every page and API, including names and phone numbers of pregnant women. | `lib/auth/session.ts`: HMAC-SHA256 tokens via Web Crypto, verified in Edge middleware **and** again in every route (`lib/auth/guard.ts` re-reads the user from the DB, so a deactivated user is locked out immediately). Constant-time comparison, 12-hour expiry. |
 | A2 | Critical | The signing secret fell back to `CRON_SECRET` and then to the hard-coded string `"mnh-clinical-session-key"`. | Even with A1 fixed, tokens could be minted by anyone who read the source. | `SESSION_SECRET` (≥ 32 chars) is mandatory. If it is missing, middleware returns 503 rather than falling back. |
 | A3 | Critical | `admin` / `admin123` worked whenever `CLINICAL_ADMIN_PASSWORD` was unset. | Default credentials on a public URL (Deployment Protection is off). | Bootstrap admin exists only while `CLINICAL_ADMIN_PASSWORD` (≥ 12 chars) is set. It is meant for first setup only; real accounts come from `npm run user:create`. |
-| A4 | Critical | Passwords were stored and compared in **plaintext** (`user.password === password`). | A DB leak or log exposes every credential. | bcrypt (cost 12) in `lib/auth/password.ts`. Plaintext values in the DB can **never** match, so legacy users must be re-issued passwords (§6 step 5). A dummy hash comparison on unknown usernames keeps timing uniform. |
+| A4 | Critical | Passwords were stored and compared in **plaintext** (`user.password === password`). | A DB leak or log exposes every credential. | bcrypt (cost 12) in `lib/auth/password.ts`. Plaintext values in the DB can **never** match, so legacy users must be re-issued passwords (§7 step 5). A dummy hash comparison on unknown usernames keeps timing uniform. |
 | A5 | Medium | No rate limiting or lockout. | Online password guessing. | **Deliberately no account lockout:** with a single researcher, a lockout would let anyone who knows the username lock the only account. Guessing is slowed by bcrypt (cost 12, roughly 4 attempts/s per function instance), so the defence is a long password (16+ characters or a passphrase). |
 | A6 | Critical | No roles were enforced. The `role` field existed but nothing checked it. | A RESEARCHER account could read PII, edit clinical data and delete participants. | `lib/auth/permissions.ts` maps permission → roles. Every route calls `requirePermission`, and middleware restricts RESEARCHER to `/reports`, `/dashboard`, `/api/reports/*`. The nav hides links the role cannot use. |
 | A7 | Critical | `/api/cron/scheduler` was public unless `CRON_SECRET` happened to be set. | Anyone could trigger mass SMS sends (cost, patient harassment). | `CRON_SECRET` (≥ 16 chars) is **required**. Without it the endpoint refuses. Comparison is constant-time. |
@@ -93,6 +93,7 @@ itself. The code paths are the same as `next start`, but see §6 for the build-t
 | M8 | Medium | Run time was unbounded. | Vercel Hobby kills the function mid-batch, which feeds M2. | 45 s budget, batches of 25, concurrency 5. `truncated: true` is reported when the budget ran out. `maxDuration = 60`. |
 | M9 | Medium | Delivery status could move backwards (`delivered` → `failed` on a late callback). | Indicator noise. | Outbox state machine (§3.2). Every callback is stored in `DeliveryEvent` with `applied: true/false`. |
 | M10 | Medium | The outbox UI counted `sent` + `submitted` as "delivered". | Overstated delivery. | "Delivered" means `delivered` only. |
+| M11 | Medium | Any scheduler run sent every overdue message immediately, whatever the time. | Pressing "Sync scheduler" late in the evening, or an external pinger at the wrong hour, texted patients at night. | Automated dispatch runs only inside the EAT send windows. Outside them it sends nothing and returns `outsideSendWindow: true`, and the Sync buttons show a warning. Staff-initiated single sends are unaffected. |
 
 ### 2.4 Study design (randomised trial integrity)
 
@@ -111,7 +112,7 @@ itself. The code paths are the same as `next start`, but see §6 for the build-t
 |---|---|---|---|---|
 | R1 | High | Indicators were computed inline in the page with inconsistent denominators: all appointments rather than due ones, all births rather than births with a known place, sandbox sends counted as delivered. | Reported percentages were not the defined indicators. | `lib/reports/indicators.ts` with documented numerator and denominator for each: ANC on-time among due contacts, ANC4/ANC8 by delivery, missed-visit follow-up, facility births among known places, PNC within 7 days, SMS delivered among real sends, opt-out among non-withdrawn participants. Unit-tested. |
 | R2 | Medium | The CSV export was not escaped. | Formula injection when opened in Excel. | RFC-4180 quoting with a leading `'` for `= + - @` cells. Exports are audited. |
-| R3 | Medium | The WHO/EDHS "benchmark" numbers on the reports page have no source. | Misleading comparison. | **Not changed.** See §9. |
+| R3 | Medium | The WHO/EDHS "benchmark" numbers on the reports page have no source. | Misleading comparison. | **Not changed.** See §10. |
 
 ### 2.6 Operations
 
@@ -255,7 +256,25 @@ These are encoded as defaults. Each is a one-line change if the study team decid
 
 ---
 
-## 6. Deployment runbook (Vercel + Postgres)
+## 6. Vercel and database constraints
+
+How each constraint in the project brief is handled:
+
+| Constraint | How this PR handles it |
+|---|---|
+| **Vercel Hobby: one cron run per day** | `vercel.json` stays at `0 6 * * *` (06:00 UTC = 09:00 EAT, inside the morning send window); that run plans and dispatches. Evening-window messages go out on the next morning's run, unless you add an external trigger (§7 step 9). Any trigger is safe: claims stop double sends, and the window check stops night sends. |
+| **Function timeout** | Scheduler routes set `maxDuration = 60`. Dispatch has a 45 s budget, batches of 25, concurrency 5, and a 10 s timeout per gateway call. If the budget runs out it stops cleanly (`truncated: true`) and the next run continues. Messages caught mid-send by a killed function are marked failed after 15 minutes rather than resent blindly. |
+| **Serverless connections to Postgres** | Use the provider's **pooled** URL as `DATABASE_URL` with `?pgbouncer=true&connection_limit=1`. The Prisma client is reused per warm instance. Randomisation uses a short transaction with `FOR UPDATE SKIP LOCKED`, which works through PgBouncer in transaction mode. |
+| **Migrations need a direct connection** | `directUrl = env("DIRECT_URL")` in the schema. `prisma migrate deploy` (run in `npm run build`) uses it. Without a pooler, set `DIRECT_URL` to the same value as `DATABASE_URL`. |
+| **No migration history (`db push`)** | `0_baseline` plus a one-time `migrate resolve` (§7). After that, schema changes ship with each deploy. |
+| **Cascade deletes** | All study foreign keys are `ON DELETE RESTRICT`, and there is no delete endpoint. |
+| **Deployment Protection is off (app is public)** | Every route authenticates itself: session plus role for the app, `CRON_SECRET` for cron, a per-message token for delivery callbacks, a shared secret for inbound SMS. Nothing relies on Vercel's protection. |
+| **Cron auth was optional** | `CRON_SECRET` is now required. If it's missing, the endpoint refuses to run. |
+| **Edge middleware** | Session verification uses Web Crypto (no Node `crypto`), so it runs on the Edge runtime. DB checks happen in the Node route handlers. |
+| **Env var names in the brief** | `AFROMESSAGE_API_KEY` and `AFROMESSAGE_SENDER_ID` are accepted as aliases, so the existing Vercel settings keep working. |
+| **Repo root** | The PR targets `main`, where the Next.js app sits at the repository root (base commit `fa24a27`, the same as `nextjs-main`). Vercel's Root Directory should be the repo root. |
+
+## 7. Deployment runbook (Vercel + Postgres)
 
 > **Order matters.** The build now runs `prisma migrate deploy`. On the existing database, which
 > was created with `db push`, the first deploy **fails at build time** (safely, so the old
@@ -267,7 +286,7 @@ These are encoded as defaults. Each is a one-line change if the study team decid
    npx prisma migrate resolve --applied 0_baseline   # or: npm run db:baseline
    ```
    This only records that the current schema equals `0_baseline`. It changes no data.
-3. **Set the environment variables** in Vercel for Production (and Preview if used); see §7.
+3. **Set the environment variables** in Vercel for Production (and Preview if used); see §8.
    The new required ones are `SESSION_SECRET`, `DIRECT_URL`, `CRON_SECRET` and
    `AFROMESSAGE_WEBHOOK_SECRET`. Set `CLINICAL_ADMIN_PASSWORD` temporarily.
 4. **Deploy (merge).** The build runs `migrate deploy`, which applies `1_integrity_hardening`. Read the
@@ -297,7 +316,7 @@ These are encoded as defaults. Each is a one-line change if the study team decid
 `AllocationSlot`. The study team must decide whether to analyse them separately, exclude them, or
 re-consent. The code does not reassign them.
 
-## 7. Environment variables
+## 8. Environment variables
 
 | Variable | Required | Notes |
 |---|---|---|
@@ -315,7 +334,7 @@ re-consent. The code does not reassign them.
 | `REQUIRE_SEPARATE_TEMPLATE_APPROVER` | no | `1` = approver must differ from author. Off by default (single-researcher study). |
 | `SEED_ADMIN_USERNAME` / `_EMAIL` / `_PASSWORD` | no | Optional admin created by `npm run seed` |
 
-## 8. Roles
+## 9. Roles
 
 The study is currently run by one researcher, who should use a single **ADMIN** account. The other
 roles exist so that adding a midwife or an external analyst later doesn't mean giving them full
@@ -331,7 +350,7 @@ access.
 
 ---
 
-## 9. Known follow-ups (not fixed in this PR)
+## 10. Known follow-ups (not fixed in this PR)
 
 | Item | Why it's open | Suggested fix |
 |---|---|---|
@@ -342,12 +361,12 @@ access.
 | `ParticipantActions.tsx` is unused | Dead code. Its body shape was aligned with the contract but it is not rendered. | Delete or wire up. |
 | `/api/sms/calculate-segments` returns 500 on malformed JSON | Not using `parseBody`. | Switch to the shared contract helper. |
 | WHO/EDHS benchmark numbers on Reports have no citation | Unverified figures shown next to study results. | Add sources (EDHS 2016 / EMDHS 2019 tables) or remove. |
-| Existing participants' non-random arms | See §6. | Study team decision. |
+| Existing participants' non-random arms | See §7. | Study team decision. |
 | No automated E2E suite in CI | The checks in §1 were run manually. | Add a GitHub Action with Postgres service + `migrate deploy` + `vitest` + scripted HTTP checks. |
 
 ---
 
-## 10. Where things live
+## 11. Where things live
 
 | Concern | File |
 |---|---|
