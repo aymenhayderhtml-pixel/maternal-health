@@ -85,7 +85,10 @@ export async function PATCH(req: NextRequest) {
       const current = await tx.messageTemplate.findUnique({ where: { id: body.id } });
       if (!current) throw new DomainError("Template not found", 404);
       assertTemplateTransition(current.approvalStatus, nextStatus);
-      if (nextStatus === "approved" && current.createdBy && current.createdBy === label) {
+      // Separation of duties is opt-in: a single-researcher deployment has nobody else
+      // to approve. Self-approval stays visible because createdBy === approvedBy.
+      const requireSecondApprover = process.env.REQUIRE_SEPARATE_TEMPLATE_APPROVER === "1";
+      if (requireSecondApprover && nextStatus === "approved" && current.createdBy && current.createdBy === label) {
         throw new DomainError("A template must be approved by someone other than its author.", 409);
       }
       const res = await tx.messageTemplate.updateMany({

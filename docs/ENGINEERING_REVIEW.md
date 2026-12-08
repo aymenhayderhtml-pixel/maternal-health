@@ -100,7 +100,7 @@ itself. The code paths are the same as `next start`, but see §6 for the build-t
 |---|---|---|---|---|
 | S1 | Critical | The study arm came from the **registration form**, defaulting to `intervention_gain`. No one was ever allocated to `control`. | This is not a randomised trial: allocation is chosen by staff, so selection bias is possible, and the control arm is empty. Results would not be publishable. | Server-side **stratified permuted-block randomisation** (`lib/study/randomization.ts`). Strata are facility × risk (low vs raised). Random block sizes are 3 or 6 with a 1:1:1 ratio, from `crypto.randomInt`. Slots are pre-generated in `AllocationSlot` and claimed with `SELECT … FOR UPDATE SKIP LOCKED`, so concurrent enrolments can't take the same slot. Any client value is ignored. Allocation is audited. |
 | S2 | High | A missing template variant for the participant's framing or language silently fell back to another framing or language. | Contamination: a loss-framed participant receives gain-framed content. | Exact variant only. A missing variant is skipped and counted (`skippedNoVariant`) so it is visible. |
-| S3 | High | Templates were created already `approved`, and the author could approve their own. | Unreviewed clinical content goes straight to patients. | Templates start as `draft` and move draft → in_review → approved → retired. The approver must differ from the author (`createdBy` ≠ `approvedBy`). Retiring cancels that template's queued messages. |
+| S3 | High | Templates were created already `approved`, with no record of who wrote or approved them. | Unreviewed clinical content goes straight to patients. | Templates start as `draft` and move draft → in_review → approved → retired, so sending requires a deliberate approval step. `createdBy` and `approvedBy` are recorded. Requiring a *different* approver is opt-in (`REQUIRE_SEPARATE_TEMPLATE_APPROVER=1`), because this study is run by a single researcher. Retiring cancels that template's queued messages. |
 | S4 | High | DELETE on a participant hard-deleted the participant and **cascaded** to pregnancies, appointments and messages. | Irrecoverable loss of trial data, and breaks intention-to-treat. | No delete. ADMIN-only **withdrawal** records `withdrawnAt`, `withdrawnBy` and the reason, and stops open work. All study foreign keys are `ON DELETE RESTRICT`. |
 | S5 | Medium | Consent: `consentRecordedBy` held the *method*. There was no timestamp and no explicit confirmation. | Audit trail is insufficient for ethics review. | `consentMethod`, `consentedAt`, and `consentConfirmed: true` are required at enrolment. Data is backfilled from the old column. |
 | S6 | Medium | No audit trail. | Can't answer "who changed this?" | `AuditEvent` rows for enrolment, allocation, visits, outcomes, withdrawal, template approval and exports. |
@@ -184,8 +184,9 @@ one `ongoing` pregnancy per participant (partial unique index).
 
 ### 3.6 MessageTemplate
 
-`draft → in_review → approved → retired`, plus `in_review → draft` (returned for changes). The
-approver must not be the author. Only `approved` templates are used by the planner.
+`draft → in_review → approved → retired`, plus `in_review → draft` (returned for changes) and
+`draft → retired`. Only `approved` templates are used by the planner. With
+`REQUIRE_SEPARATE_TEMPLATE_APPROVER=1` the approver must not be the author.
 
 ### 3.7 User session / account (implicit before, now modelled)
 
@@ -221,7 +222,7 @@ SQL. "App" means server-side validation or compare-and-set.
 | Messages are only sent inside the EAT send windows | first send only | App: retries are also pushed into windows |
 | Visits match the pregnancy phase (no PNC before delivery) | nothing | App |
 | Dates are interpreted in EAT, never server-local | nothing | App: `lib/time/eat.ts` |
-| Template approver ≠ author | nothing | App |
+| Template approver ≠ author (when `REQUIRE_SEPARATE_TEMPLATE_APPROVER=1`) | nothing | App |
 | Arm framing ⇒ exact variant (no cross-framing fallback) | violated | App |
 | Session ⇒ signature valid **and** user active **and** role allowed | violated (A1) | App (Edge + Node) |
 
@@ -272,13 +273,16 @@ These are encoded as defaults. Each is a one-line change if the study team decid
 4. **Deploy (merge).** The build runs `migrate deploy`, which applies `1_integrity_hardening`. Read the
    build log for `NOTICE` lines (§4). If it aborts on "more than one ongoing pregnancy", close the
    stale pregnancy rows and redeploy.
-5. **Create real accounts.** Existing users have plaintext passwords, which can no longer log in:
+5. **Create your real account.** Existing users have plaintext passwords, which can no longer log in.
+   For a single-researcher study, one ADMIN account covers everything (clinical entry, templates,
+   scheduler, reports):
    ```bash
-   NEW_USER_PASSWORD='…' npm run user:create -- --username amina --email … --role MIDWIFE --reset
+   NEW_USER_PASSWORD='…' npm run user:create -- --username <you> --email … --role ADMIN --reset
    ```
+   Add MIDWIFE or RESEARCHER accounts later only if other people join.
    Then **remove `CLINICAL_ADMIN_PASSWORD`** from Vercel and redeploy.
-6. **Seed templates** if needed (`npm run seed`; this is idempotent). Then have a SUPERVISOR or ADMIN
-   review and approve templates. New templates start as drafts and **nothing is sent until approved**.
+6. **Seed templates** if needed (`npm run seed`; this is idempotent). Then review and approve them
+   (submit for review → approve; you can approve your own). New templates start as drafts and **nothing is sent until approved**.
 7. **Configure AfroMessage**:
    - delivery callback base: `https://<app>/api/webhook/afromessage/callback` (the per-message `?token=` is appended automatically)
    - inbound URL: `https://<app>/api/webhook/afromessage/inbound?secret=<AFROMESSAGE_WEBHOOK_SECRET>`
@@ -308,9 +312,14 @@ re-consent. The code does not reassign them.
 | `SMS_SANDBOX` | no | `1` = fake successful sends (test deployments) |
 | `CLINICAL_ADMIN_PASSWORD` | setup only | ≥ 12 chars. Enables bootstrap `admin`. Remove after creating users. |
 | `DEFAULT_FACILITY_CODE` | no | Default `WUSH-001` |
+| `REQUIRE_SEPARATE_TEMPLATE_APPROVER` | no | `1` = approver must differ from author. Off by default (single-researcher study). |
 | `SEED_ADMIN_USERNAME` / `_EMAIL` / `_PASSWORD` | no | Optional admin created by `npm run seed` |
 
 ## 8. Roles
+
+The study is currently run by one researcher, who should use a single **ADMIN** account. The other
+roles exist so that adding a midwife or an external analyst later doesn't mean giving them full
+access.
 
 | Permission | ADMIN | SUPERVISOR | MIDWIFE | RESEARCHER |
 |---|:-:|:-:|:-:|:-:|
@@ -327,8 +336,7 @@ re-consent. The code does not reassign them.
 | Item | Why it's open | Suggested fix |
 |---|---|---|
 | **Possible duplicate on gateway timeout** | If AfroMessage accepts a message but the response times out, the row is marked failed or retryable and could be resent. | Use AfroMessage's idempotency or reference field if available, or don't auto-retry timeouts (treat them like stale `sending`). |
-| Login rate limiting is per-account lockout only | No per-IP limit. Lockout can be used to lock a known user out for 15 minutes. | Add IP-based limiting (Vercel KV / Upstash) once available. |
-| Single bootstrap admin cannot approve their own templates | The author ≠ approver rule needs two privileged users. | Create a SUPERVISOR account (intended), or document an emergency override. |
+| Login rate limiting is per-account lockout only | No per-IP limit. With a single user, someone who knows the username can lock the only account out for 15 minutes at a time. Recovery: wait, or `npm run user:create -- --reset`. | Add IP-based limiting (Vercel KV / Upstash) once available. |
 | DOM-walking i18n translator | Mutates rendered text at runtime, which can mistranslate clinical values and fights React. | Move to message catalogs (`next-intl`). |
 | `messages/new` UI lacks GA/PNC window fields | Templates created in the UI have no targeting window, so they rely on defaults. | Add the fields to the form and contract. |
 | `ParticipantActions.tsx` is unused | Dead code. Its body shape was aligned with the contract but it is not rendered. | Delete or wire up. |
