@@ -56,7 +56,7 @@ itself. The code paths are the same as `next start`, but see §7 for the build-t
 | A1 | Critical | `middleware.ts` only checked that the `mnh_session` cookie **contained a dot**. The signature was never verified anywhere. | Anyone could set `mnh_session=a.b` and get full access to every page and API, including names and phone numbers of pregnant women. | `lib/auth/session.ts`: HMAC-SHA256 tokens via Web Crypto, verified in Edge middleware **and** again in every route (`lib/auth/guard.ts` re-reads the user from the DB, so a deactivated user is locked out immediately). Constant-time comparison, 12-hour expiry. |
 | A2 | Critical | The signing secret fell back to `CRON_SECRET` and then to the hard-coded string `"mnh-clinical-session-key"`. | Even with A1 fixed, tokens could be minted by anyone who read the source. | `SESSION_SECRET` (≥ 32 chars) is mandatory. If it is missing, middleware returns 503 rather than falling back. |
 | A3 | Critical | `admin` / `admin123` worked whenever `CLINICAL_ADMIN_PASSWORD` was unset. | Default credentials on a public URL (Deployment Protection is off). | Bootstrap admin exists only while `CLINICAL_ADMIN_PASSWORD` (≥ 12 chars) is set. It is meant for first setup only; real accounts come from `npm run user:create`. |
-| A4 | Critical | Passwords were stored and compared in **plaintext** (`user.password === password`). | A DB leak or log exposes every credential. | bcrypt (cost 12) in `lib/auth/password.ts`. Plaintext values in the DB can **never** match, so legacy users must be re-issued passwords (§7 step 5). A dummy hash comparison on unknown usernames keeps timing uniform. |
+| A4 | Critical | Passwords were stored and compared in **plaintext** (`user.password === password`). | A DB leak or log exposes every credential. | bcrypt (cost 12) in `lib/auth/password.ts`. Plaintext values in the DB can **never** match, so legacy users must be re-issued passwords (§7 step 4). A dummy hash comparison on unknown usernames keeps timing uniform. |
 | A5 | Medium | No rate limiting or lockout. | Online password guessing. | **Deliberately no account lockout:** with a single researcher, a lockout would let anyone who knows the username lock the only account. Guessing is slowed by bcrypt (cost 12, roughly 4 attempts/s per function instance), so the defence is a long password (16+ characters or a passphrase). |
 | A6 | Critical | No roles were enforced. The `role` field existed but nothing checked it. | A RESEARCHER account could read PII, edit clinical data and delete participants. | `lib/auth/permissions.ts` maps permission → roles. Every route calls `requirePermission`, and middleware restricts RESEARCHER to `/reports`, `/dashboard`, `/api/reports/*`. The nav hides links the role cannot use. |
 | A7 | Critical | `/api/cron/scheduler` was public unless `CRON_SECRET` happened to be set. | Anyone could trigger mass SMS sends (cost, patient harassment). | `CRON_SECRET` (≥ 16 chars) is **required**. Without it the endpoint refuses. Comparison is constant-time. |
@@ -118,7 +118,7 @@ itself. The code paths are the same as `next start`, but see §7 for the build-t
 
 | # | Sev | Before | Impact | Fix |
 |---|---|---|---|---|
-| O1 | High | Schema was managed with `prisma db push`, with no migration history. | Cannot evolve production safely or add constraints. | `prisma/migrations/0_baseline` (the old schema exactly) plus `1_integrity_hardening`. `build` runs `prisma migrate deploy` against `DIRECT_URL`. |
+| O1 | High | Schema was managed with `prisma db push`, with no migration history. | Cannot evolve production safely or add constraints. | `prisma/migrations/0_baseline` (the old schema exactly) plus `1_integrity_hardening`. `npm run build` (`scripts/vercel-build.mjs`) migrates on production deploys only, baselines a `db push` database automatically, and retries a rolled-back migration. |
 | O2 | Medium | The seed duplicated template variants on every run and created demo participants. | Duplicate data in production. | Idempotent seed (upserts), with no demo participants. An optional admin comes from `SEED_ADMIN_*` env. |
 | O3 | Medium | `.env.dev` and `.env.test` were Symfony leftovers committed to the repo. `scripts/verify.mjs` printed a phone number. | Confusion, and PII in logs. | Removed. A documented `.env.example` was added. |
 | O4 | Medium | All date logic used the server's local time zone (UTC on Vercel, UTC+3 locally). | "Today", "missed" and send windows behaved differently in dev and prod. | `lib/time/eat.ts`: all day boundaries are explicit EAT (UTC+3, no DST). Tests run with `TZ=UTC` to catch regressions. |
@@ -262,10 +262,11 @@ How each constraint in the project brief is handled:
 
 | Constraint | How this PR handles it |
 |---|---|
-| **Vercel Hobby: one cron run per day** | `vercel.json` stays at `0 6 * * *` (06:00 UTC = 09:00 EAT, inside the morning send window); that run plans and dispatches. Evening-window messages go out on the next morning's run, unless you add an external trigger (§7 step 9). Any trigger is safe: claims stop double sends, and the window check stops night sends. |
+| **Vercel Hobby: one cron run per day** | `vercel.json` stays at `0 6 * * *` (06:00 UTC = 09:00 EAT, inside the morning send window); that run plans and dispatches. Evening-window messages go out on the next morning's run, unless you add an external trigger (§7 step 8). Any trigger is safe: claims stop double sends, and the window check stops night sends. |
 | **Function timeout** | Scheduler routes set `maxDuration = 60`. Dispatch has a 45 s budget, batches of 25, concurrency 5, and a 10 s timeout per gateway call. If the budget runs out it stops cleanly (`truncated: true`) and the next run continues. Messages caught mid-send by a killed function are marked failed after 15 minutes rather than resent blindly. |
 | **Serverless connections to Postgres** | Use the provider's **pooled** URL as `DATABASE_URL` with `?pgbouncer=true&connection_limit=1`. The Prisma client is reused per warm instance. Randomisation uses a short transaction with `FOR UPDATE SKIP LOCKED`, which works through PgBouncer in transaction mode. |
-| **Migrations need a direct connection** | `directUrl = env("DIRECT_URL")` in the schema. `prisma migrate deploy` (run in `npm run build`) uses it. Without a pooler, set `DIRECT_URL` to the same value as `DATABASE_URL`. |
+| **Migrations need a direct connection** | `directUrl = env("DIRECT_URL")` in the schema. `prisma migrate deploy` (run in `npm run build`) uses it. If it isn't set, the build uses `DATABASE_URL`, which is fine without a pooler. |
+| **Preview deployments share the production DB** | Preview builds skip migrations entirely. Only `VERCEL_ENV=production` (or `MIGRATE_ON_BUILD=1`) migrates. |
 | **No migration history (`db push`)** | `0_baseline` plus a one-time `migrate resolve` (§7). After that, schema changes ship with each deploy. |
 | **Cascade deletes** | All study foreign keys are `ON DELETE RESTRICT`, and there is no delete endpoint. |
 | **Deployment Protection is off (app is public)** | Every route authenticates itself: session plus role for the app, `CRON_SECRET` for cron, a per-message token for delivery callbacks, a shared secret for inbound SMS. Nothing relies on Vercel's protection. |
@@ -276,23 +277,29 @@ How each constraint in the project brief is handled:
 
 ## 7. Deployment runbook (Vercel + Postgres)
 
-> **Order matters.** The build now runs `prisma migrate deploy`. On the existing database, which
-> was created with `db push`, the first deploy **fails at build time** (safely, so the old
-> version stays live) until step 2 has been done.
+> **What the build does.** `npm run build` runs `scripts/vercel-build.mjs`:
+> - **Preview deployments never migrate.** They usually share the production `DATABASE_URL`,
+>   so a branch preview must not change its schema.
+> - **Production deployments** (`VERCEL_ENV=production`) migrate before `next build`:
+>   - An existing `db push` database (tables but no migration history) is **baselined automatically**.
+>   - `DIRECT_URL` falls back to `DATABASE_URL` if it is not set.
+>   - `1_integrity_hardening` runs inside one transaction. If anything fails, **nothing in the
+>     database changes**, the build fails, the previous deployment stays live, and the next deploy
+>     retries automatically.
+>
+> All of this was tested on a copy of the old `db push` schema with dirty data: preview build,
+> first production deploy, redeploy, a deliberately failing migration, and recovery after fixing
+> the data.
 
-1. **Back up the database.** Use a Neon/Supabase branch or snapshot, or `pg_dump "$DIRECT_URL" > backup.sql`.
-2. **Baseline** the existing DB once, from a machine with `DIRECT_URL` set:
-   ```bash
-   npx prisma migrate resolve --applied 0_baseline   # or: npm run db:baseline
-   ```
-   This only records that the current schema equals `0_baseline`. It changes no data.
-3. **Set the environment variables** in Vercel for Production (and Preview if used); see §8.
-   The new required ones are `SESSION_SECRET`, `DIRECT_URL`, `CRON_SECRET` and
-   `AFROMESSAGE_WEBHOOK_SECRET`. Set `CLINICAL_ADMIN_PASSWORD` temporarily.
-4. **Deploy (merge).** The build runs `migrate deploy`, which applies `1_integrity_hardening`. Read the
-   build log for `NOTICE` lines (§4). If it aborts on "more than one ongoing pregnancy", close the
-   stale pregnancy rows and redeploy.
-5. **Create your real account.** Existing users have plaintext passwords, which can no longer log in.
+1. **Back up the database.** Use a Neon/Supabase branch or snapshot, or `pg_dump "$DATABASE_URL" > backup.sql`.
+2. **Set the environment variables** in Vercel for Production (and Preview if used); see §8.
+   The new required ones are `SESSION_SECRET`, `CRON_SECRET` and `AFROMESSAGE_WEBHOOK_SECRET`.
+   `DIRECT_URL` is needed only if `DATABASE_URL` goes through a pooler. Set
+   `CLINICAL_ADMIN_PASSWORD` temporarily.
+3. **Deploy (merge).** Check the build log for `[build]` lines and any `NOTICE` lines (§4). If it
+   stops with "more than one ongoing pregnancy (MOM-…)", record the outcome of the older pregnancy
+   for those participants and redeploy.
+4. **Create your real account.** Existing users have plaintext passwords, which can no longer log in.
    For a single-researcher study, one ADMIN account covers everything (clinical entry, templates,
    scheduler, reports):
    ```bash
@@ -300,14 +307,14 @@ How each constraint in the project brief is handled:
    ```
    Add MIDWIFE or RESEARCHER accounts later only if other people join.
    Then **remove `CLINICAL_ADMIN_PASSWORD`** from Vercel and redeploy.
-6. **Seed templates** if needed (`npm run seed`; this is idempotent). Then review and approve them
+5. **Seed templates** if needed (`npm run seed`; this is idempotent). Then review and approve them
    (submit for review → approve; you can approve your own). New templates start as drafts and **nothing is sent until approved**.
-7. **Configure AfroMessage**:
+6. **Configure AfroMessage**:
    - delivery callback base: `https://<app>/api/webhook/afromessage/callback` (the per-message `?token=` is appended automatically)
    - inbound URL: `https://<app>/api/webhook/afromessage/inbound?secret=<AFROMESSAGE_WEBHOOK_SECRET>`
-8. **Turn sending on** with `SMS_LIVE=1` once templates are approved. Until then, production runs
+7. **Turn sending on** with `SMS_LIVE=1` once templates are approved. Until then, production runs
    with SMS `disabled` and the cron response says so.
-9. **Cron.** Vercel Hobby allows one run per day. `vercel.json` runs it at 06:00 UTC (09:00 EAT, inside the morning send window), and that run plans and dispatches. Use the in-app
+8. **Cron.** Vercel Hobby allows one run per day. `vercel.json` runs it at 06:00 UTC (09:00 EAT, inside the morning send window), and that run plans and dispatches. Use the in-app
    "Sync scheduler" (ADMIN or SUPERVISOR) for extra runs. An external pinger can call
    `GET /api/cron/scheduler?mode=dispatch` with `Authorization: Bearer $CRON_SECRET` to dispatch
    inside both daily send windows (recommended: 08:05 and 19:05 EAT).
@@ -321,7 +328,8 @@ re-consent. The code does not reassign them.
 | Variable | Required | Notes |
 |---|---|---|
 | `DATABASE_URL` | yes | Pooled URL (`?pgbouncer=true&connection_limit=1` on Neon/Supabase) |
-| `DIRECT_URL` | yes | Unpooled URL for migrations (locally the same as `DATABASE_URL`) |
+| `DIRECT_URL` | if pooled | Unpooled URL for migrations. Falls back to `DATABASE_URL` when unset. |
+| `MIGRATE_ON_BUILD` | no | `1` = run migrations in a non-production build (e.g. a staging DB) |
 | `SESSION_SECRET` | yes | ≥ 32 random chars (`openssl rand -base64 48`). Rotating it logs everyone out. |
 | `CRON_SECRET` | yes | ≥ 16 chars. Vercel Cron sends it automatically. |
 | `AFROMESSAGE_WEBHOOK_SECRET` | yes for STOP | ≥ 16 chars. Without it the inbound webhook rejects everything. |

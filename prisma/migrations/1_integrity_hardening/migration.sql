@@ -3,9 +3,12 @@
 -- with RESTRICT, and enforces the invariants listed in docs/ENGINEERING_REVIEW.md
 -- at the database level.
 --
--- Existing databases created with `prisma db push` must first be baselined:
---   npx prisma migrate resolve --applied 0_baseline
--- then:  npx prisma migrate deploy
+-- Existing databases created with `prisma db push` are baselined automatically by
+-- `npm run build` (scripts/vercel-build.mjs). Manually:
+--   npx prisma migrate resolve --applied 0_baseline && npx prisma migrate deploy
+
+-- All-or-nothing: if any step fails, nothing is changed.
+BEGIN;
 
 -- ---------------------------------------------------------------------------
 -- 1. Data clean-up that must happen before the new unique indexes are created
@@ -346,3 +349,5 @@ BEGIN
     END;
   END LOOP;
 END $$;
+
+COMMIT;
