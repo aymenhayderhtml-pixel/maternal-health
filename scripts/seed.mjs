@@ -1,36 +1,40 @@
+/**
+ * Idempotent seed: safe to run repeatedly (everything is an upsert).
+ *
+ * Creates the study facility and the approved message bank. It deliberately
+ * creates NO demo participants: enrol through the UI so randomisation, consent
+ * and the WHO schedule are applied exactly as in production.
+ *
+ * Optional first admin account:
+ *   SEED_ADMIN_USERNAME=... SEED_ADMIN_EMAIL=... SEED_ADMIN_PASSWORD=... npm run seed
+ */
 import { PrismaClient } from "@prisma/client";
+import bcrypt from "bcryptjs";
 
 const prisma = new PrismaClient();
 
-async function main() {
-  console.log("Seeding Maternal & Newborn Health initial data...");
+function segments(text) {
+  const n = Array.from(text).length;
+  const ucs2 = /[^\x20-\x7E\r\n]/.test(text);
+  if (n === 0) return 0;
+  if (ucs2) return n <= 70 ? 1 : Math.ceil(n / 67);
+  return n <= 160 ? 1 : Math.ceil(n / 153);
+}
 
-  // 1. Facilities
-  const f1 = await prisma.facility.upsert({
-    where: { code: "HC-WLK-01" },
+async function main() {
+  console.log("Seeding Maternal & Newborn Health reference data...");
+
+  const facility = await prisma.facility.upsert({
+    where: { code: "WUSH-001" },
     update: {},
     create: {
-      name: "Wolkite Health Center",
-      code: "HC-WLK-01",
+      name: "Wolkite University Specialized Hospital",
+      code: "WUSH-001",
       woreda: "Wolkite Town",
       zone: "Gurage",
-      phone: "+251113220011",
     },
   });
 
-  const f2 = await prisma.facility.upsert({
-    where: { code: "HP-JMA-02" },
-    update: {},
-    create: {
-      name: "Jimma Primary Hospital",
-      code: "HP-JMA-02",
-      woreda: "Jimma Town",
-      zone: "Jimma",
-      phone: "+251471110022",
-    },
-  });
-
-  // 2. Message Templates with Gain and Loss Framing in Amharic & English
   const templates = [
     {
       code: "GA_W20_NUTRITION",
@@ -75,6 +79,15 @@ async function main() {
       lossEn: "Important: Missing your scheduled antenatal visit leaves potential complications undetected.",
     },
     {
+      code: "PNC_REMINDER_72H",
+      stream: "pnc_reminder",
+      topic: "72-Hour Postnatal Checkup Reminder",
+      gainAm: "ማስታወሻ፡ የድህረ ወሊድ ክትትል ቀጠሮዎ በቅርቡ ነው። በሰዓቱ መገኘት የእርስዎንና የልጅዎን ጤና ይጠብቃል።",
+      lossAm: "አስፈላጊ፡ የድህረ ወሊድ ቀጠሮዎን ካላከበሩ የእርስዎና የልጅዎ የጤና ችግሮች ሳይታወቁ ሊቀሩ ይችላሉ።",
+      gainEn: "Reminder: Your postnatal checkup is in 3 days. Attending keeps you and your baby healthy.",
+      lossEn: "Important: Missing your postnatal checkup can leave problems for you or your baby undetected.",
+    },
+    {
       code: "RESCHEDULE_MISSED_APT",
       stream: "reschedule",
       topic: "Missed Appointment Rescheduling Follow-up",
@@ -93,227 +106,50 @@ async function main() {
         code: t.code,
         stream: t.stream,
         topic: t.topic,
-        gaFromWeeks: t.gaFrom || null,
-        gaToWeeks: t.gaTo || null,
-        pncDayFrom: t.pncFrom || null,
-        pncDayTo: t.pncTo || null,
+        gaFromWeeks: t.gaFrom ?? null,
+        gaToWeeks: t.gaTo ?? null,
+        pncDayFrom: t.pncFrom ?? null,
+        pncDayTo: t.pncTo ?? null,
         approvalStatus: "approved",
+        createdBy: "seed",
+        approvedBy: "seed (protocol-approved message bank)",
       },
     });
 
-    // Amharic Gain
-    await prisma.templateVariant.create({
-      data: {
-        templateId: tpl.id,
-        language: "am",
-        framing: "gain",
-        body: t.gainAm,
-        segmentCount: Array.from(t.gainAm).length > 70 ? 2 : 1,
-      },
-    });
-
-    // Amharic Loss
-    await prisma.templateVariant.create({
-      data: {
-        templateId: tpl.id,
-        language: "am",
-        framing: "loss",
-        body: t.lossAm,
-        segmentCount: Array.from(t.lossAm).length > 70 ? 2 : 1,
-      },
-    });
-
-    // English Gain
-    await prisma.templateVariant.create({
-      data: {
-        templateId: tpl.id,
-        language: "en",
-        framing: "gain",
-        body: t.gainEn,
-        segmentCount: Math.ceil(t.gainEn.length / 160),
-      },
-    });
-  }
-
-  // 3. Sample Enrolled Mother (Tigist Haile - GA 20 Weeks)
-  const today = new Date();
-  const lmpDate = new Date(today);
-  lmpDate.setDate(lmpDate.getDate() - 140); // 20 weeks ago
-  const eddDate = new Date(lmpDate);
-  eddDate.setDate(eddDate.getDate() + 280);
-
-  const m1 = await prisma.participant.upsert({
-    where: { publicCode: "MOM-TGST01" },
-    update: {},
-    create: {
-      publicCode: "MOM-TGST01",
-      fullName: "Tigist Haile",
-      kebele: "Kebele 03",
-      facilityId: f1.id,
-      studyArm: "intervention_gain",
-      preferredLanguage: "am",
-      status: "active_pregnant",
-      consentRecordedBy: "Sister Almaz Bekele",
-      phones: {
-        create: {
-          numberE164: "+251911223344",
-          phoneHash: "hash_test_1",
-          isPrimary: true,
-          ownerType: "self",
-        },
-      },
-      pregnancies: {
-        create: {
-          lmpDate,
-          eddDate,
-          datingMethod: "lmp",
-          riskStatus: "low",
-          outcome: "ongoing",
-        },
-      },
-      appointments: {
-        create: {
-          kind: "anc",
-          scheduledFor: new Date(Date.now() + 48 * 60 * 60 * 1000), // In 48 hours
-          status: "scheduled",
-          recordedBy: "Sister Almaz Bekele",
-        },
-      },
-    },
-  });
-
-  // 4. Participant 2: Postnatal Mother (Fatuma Mohammed)
-  const deliveryDate = new Date(today);
-  deliveryDate.setDate(deliveryDate.getDate() - 4);
-  const lmpDate2 = new Date(deliveryDate);
-  lmpDate2.setDate(lmpDate2.getDate() - 280);
-
-  const m2 = await prisma.participant.upsert({
-    where: { publicCode: "MOM-FTMA02" },
-    update: {},
-    create: {
-      publicCode: "MOM-FTMA02",
-      fullName: "Fatuma Mohammed",
-      kebele: "Kebele 01",
-      facilityId: f1.id,
-      studyArm: "intervention_loss",
-      preferredLanguage: "am",
-      status: "postnatal",
-      consentRecordedBy: "Sister Almaz Bekele",
-      phones: {
-        create: {
-          numberE164: "+251922334455",
-          phoneHash: "hash_test_2",
-          isPrimary: true,
-          ownerType: "spouse",
-        },
-      },
-      pregnancies: {
-        create: {
-          lmpDate: lmpDate2,
-          eddDate: deliveryDate,
-          deliveredAt: deliveryDate,
-          deliveryPlace: "Wolkite Health Center",
-          outcome: "live_birth",
-          datingMethod: "lmp",
-          riskStatus: "low",
-          babies: {
-            create: {
-              name: "Baby Dawit",
-              babyCode: "BABY-DW01",
-              dateOfBirth: deliveryDate,
-              status: "alive",
-            },
-          },
-        },
-      },
-    },
-  });
-
-  // 5. Participant 3: Missed Appointment Mother (Genet Wolde)
-  const lmpDate3 = new Date(today);
-  lmpDate3.setDate(lmpDate3.getDate() - 182); // 26 weeks
-  const eddDate3 = new Date(lmpDate3);
-  eddDate3.setDate(eddDate3.getDate() + 280);
-
-  const m3 = await prisma.participant.upsert({
-    where: { publicCode: "MOM-GNET03" },
-    update: {},
-    create: {
-      publicCode: "MOM-GNET03",
-      fullName: "Genet Wolde",
-      kebele: "Kebele 05",
-      facilityId: f2.id,
-      studyArm: "intervention_gain",
-      preferredLanguage: "am",
-      status: "active_pregnant",
-      consentRecordedBy: "Dr. Tadesse Gemechu",
-      phones: {
-        create: {
-          numberE164: "+251933445566",
-          phoneHash: "hash_test_3",
-          isPrimary: true,
-          ownerType: "self",
-        },
-      },
-      pregnancies: {
-        create: {
-          lmpDate: lmpDate3,
-          eddDate: eddDate3,
-          datingMethod: "lmp",
-          riskStatus: "low",
-          outcome: "ongoing",
-        },
-      },
-      appointments: {
-        create: {
-          kind: "anc",
-          scheduledFor: new Date(Date.now() - 48 * 60 * 60 * 1000), // 48 hours ago
-          status: "missed",
-          recordedBy: "Dr. Tadesse Gemechu",
-          notes: "Routine ANC checkup - missed attendance",
-        },
-      },
-    },
-  });
-
-  // 6. Seed sample outbox messages
-  const sampleVariant = await prisma.templateVariant.findFirst({
-    where: { template: { code: "GA_W20_NUTRITION" }, language: "am", framing: "gain" },
-  });
-
-  if (sampleVariant) {
-    const existingMsg = await prisma.outboxMessage.findFirst({
-      where: { participantId: m1.id },
-    });
-    if (!existingMsg) {
-      const p1Phone = await prisma.participantPhone.findFirst({ where: { participantId: m1.id } });
-      await prisma.outboxMessage.create({
-        data: {
-          participantId: m1.id,
-          phoneId: p1Phone.id,
-          variantId: sampleVariant.id,
-          messageContent: sampleVariant.body,
-          segments: 2,
-          status: "delivered",
-          scheduledAt: new Date(Date.now() - 2 * 3600 * 1000),
-          sentAt: new Date(Date.now() - 2 * 3600 * 1000),
-          deliveredAt: new Date(Date.now() - 2 * 3600 * 1000),
-          idempotencyKey: `SEED_MSG_M1_${Date.now()}`,
-          callbackToken: "seed_token_1",
-          deliveryEvents: {
-            create: {
-              rawStatus: "DELIVERED",
-              mappedStatus: "delivered",
-              rawPayload: { status: "DELIVERED" },
-            },
-          },
-        },
+    const variants = [
+      ["am", "gain", t.gainAm],
+      ["am", "loss", t.lossAm],
+      ["en", "gain", t.gainEn],
+      ["en", "loss", t.lossEn],
+    ];
+    for (const [language, framing, body] of variants) {
+      await prisma.templateVariant.upsert({
+        where: { templateId_language_framing: { templateId: tpl.id, language, framing } },
+        update: {},
+        create: { templateId: tpl.id, language, framing, body, segmentCount: segments(body) },
       });
     }
   }
 
-  console.log("Seeding completed successfully!");
+  const { SEED_ADMIN_USERNAME, SEED_ADMIN_EMAIL, SEED_ADMIN_PASSWORD } = process.env;
+  if (SEED_ADMIN_USERNAME && SEED_ADMIN_EMAIL && SEED_ADMIN_PASSWORD) {
+    if (SEED_ADMIN_PASSWORD.length < 10) throw new Error("SEED_ADMIN_PASSWORD must be at least 10 characters.");
+    await prisma.user.upsert({
+      where: { username: SEED_ADMIN_USERNAME },
+      update: {},
+      create: {
+        username: SEED_ADMIN_USERNAME,
+        email: SEED_ADMIN_EMAIL,
+        fullName: SEED_ADMIN_USERNAME,
+        role: "ADMIN",
+        password: await bcrypt.hash(SEED_ADMIN_PASSWORD, 12),
+        facilityId: facility.id,
+      },
+    });
+    console.log(`Admin user "${SEED_ADMIN_USERNAME}" ensured.`);
+  }
+
+  console.log(`Seed complete: facility ${facility.code}, ${templates.length} templates.`);
 }
 
 main()
@@ -321,6 +157,4 @@ main()
     console.error(e);
     process.exit(1);
   })
-  .finally(async () => {
-    await prisma.$disconnect();
-  });
+  .finally(() => prisma.$disconnect());

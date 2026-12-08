@@ -1,10 +1,13 @@
 import { NextResponse } from "next/server";
+import { requirePermission } from "@/lib/auth/guard";
+import { handleRouteError } from "@/lib/http";
 import { prisma } from "@/lib/prisma";
 
 export const dynamic = "force-dynamic";
 
 export async function GET(request: Request) {
   try {
+    await requirePermission("clinical:read");
     const { searchParams } = new URL(request.url);
     const stage = searchParams.get("stage") || "all";
     const language = searchParams.get("language") || "all";
@@ -45,8 +48,7 @@ export async function GET(request: Request) {
     }));
 
     return NextResponse.json(formatted);
-  } catch (error: any) {
-    console.error("GET /api/messages error:", error);
-    return NextResponse.json({ error: error?.message || "Failed to load message bank" }, { status: 500 });
+  } catch (error) {
+    return handleRouteError(error, "app/api/messages/route.ts");
   }
 }

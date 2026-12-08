@@ -24,14 +24,17 @@ export function OutboxLogClient({ rows }: { rows: OutboxLogRow[] }) {
   const [categoryFilter, setCategoryFilter] = useState("");
   const [expandedId, setExpandedId] = useState<number | null>(null);
 
-  const deliveredCount = rows.filter((r) => ["delivered", "submitted"].includes(r.status)).length;
-  const sentCount = rows.filter((r) => r.status === "sent").length;
+  // "submitted"/"sent" only mean the gateway accepted the message; only a
+  // delivery report proves it reached the phone.
+  const SENT_STATUSES = ["sending", "submitted", "sent"];
+  const deliveredCount = rows.filter((r) => r.status === "delivered").length;
+  const sentCount = rows.filter((r) => SENT_STATUSES.includes(r.status)).length;
   const queuedCount = rows.filter((r) => ["pending", "queued"].includes(r.status)).length;
   const failedCount = rows.filter((r) => r.status === "failed").length;
 
   const filtered = rows.filter((r) => {
-    if (statusFilter === "delivered" && !["delivered", "submitted"].includes(r.status)) return false;
-    if (statusFilter === "sent" && r.status !== "sent") return false;
+    if (statusFilter === "delivered" && r.status !== "delivered") return false;
+    if (statusFilter === "sent" && !SENT_STATUSES.includes(r.status)) return false;
     if (statusFilter === "queued" && !["pending", "queued"].includes(r.status)) return false;
     if (statusFilter === "failed" && r.status !== "failed") return false;
     if (statusFilter === "cancelled" && r.status !== "cancelled") return false;

@@ -6,104 +6,131 @@
 export interface SmsSendResult {
   successful: boolean;
   gatewayMessageId: string;
-  status: "submitted" | "sent" | "delivered" | "failed";
+  status: "submitted" | "failed";
   errorMessage?: string;
+  /** True when the failure is permanent (bad config / rejected request) and retrying is pointless. */
+  permanent?: boolean;
+  sandbox: boolean;
   rawPayload: Record<string, unknown>;
 }
 
-export async function sendSms(
-  toPhone: string,
-  message: string,
-  callbackToken?: string
-): Promise<SmsSendResult> {
-  const isLive = process.env.SMS_LIVE === "1";
-  const baseUrl = process.env.AFROMESSAGE_BASE_URL || process.env.AFRO_BASE_URL || "https://api.afromessage.com/api";
-  const token = process.env.AFROMESSAGE_TOKEN || process.env.AFRO_API_KEY || "";
-  const identifierId = process.env.AFROMESSAGE_IDENTIFIER_ID || process.env.AFRO_IDENTIFIER_ID || "";
-  const senderName = process.env.AFROMESSAGE_SENDER_NAME || process.env.AFRO_SENDER_NAME || "";
-  const callbackBase = process.env.CALLBACK_BASE_URL || "";
+export type SmsMode = "live" | "sandbox" | "disabled";
 
-  // Normalize recipient to E.164
-  let recipient = toPhone.trim().replace(/\s+/g, "");
-  if (recipient.startsWith("09") || recipient.startsWith("07")) {
-    recipient = "+251" + recipient.substring(1);
-  } else if (recipient.startsWith("251")) {
-    recipient = "+" + recipient;
-  }
+const isProduction = () => process.env.VERCEL_ENV === "production" || process.env.NODE_ENV === "production";
 
-  // Sandbox Mode: If live sending disabled, return simulated success
-  if (!isLive) {
-    const fakeId = `mock_afro_${Date.now()}_${Math.random().toString(36).substring(7)}`;
-    return {
-      successful: true,
-      gatewayMessageId: fakeId,
-      status: "submitted",
-      rawPayload: {
-        mode: "sandbox",
-        provider: "AfroMessage Simulated",
-        to: recipient,
-        message,
-        token: callbackToken,
-      },
-    };
-  }
+/**
+ * live:     SMS_LIVE=1
+ * sandbox:  SMS_SANDBOX=1, or any non-production environment (fake success, no SMS)
+ * disabled: production without either flag. Nothing is sent and nothing is marked
+ *           as sent, so a missing env var can no longer silently fake deliveries.
+ */
+export function smsMode(): SmsMode {
+  if (process.env.SMS_LIVE === "1") return "live";
+  if (process.env.SMS_SANDBOX === "1" || !isProduction()) return "sandbox";
+  return "disabled";
+}
 
-  if (!token) {
+function config() {
+  return {
+    baseUrl: process.env.AFROMESSAGE_BASE_URL || "https://api.afromessage.com/api",
+    token: process.env.AFROMESSAGE_TOKEN || process.env.AFROMESSAGE_API_KEY || "",
+    identifierId: process.env.AFROMESSAGE_IDENTIFIER_ID || process.env.AFROMESSAGE_SENDER_ID || "",
+    senderName: process.env.AFROMESSAGE_SENDER_NAME || "",
+    callbackBase: process.env.CALLBACK_BASE_URL || "",
+    timeoutMs: Number(process.env.AFROMESSAGE_TIMEOUT_MS || 10000),
+  };
+}
+
+export function callbackUrlFor(callbackToken: string): string | undefined {
+  const { callbackBase } = config();
+  if (!callbackBase) return undefined;
+  return `${callbackBase.replace(/\/$/, "")}/api/webhook/afromessage/callback?token=${encodeURIComponent(callbackToken)}`;
+}
+
+/**
+ * Sends one SMS. `toE164` must already be normalised (+2519/+2517...).
+ * `callbackToken` is required so every delivery report can be authenticated.
+ */
+export async function sendSms(toE164: string, message: string, callbackToken: string): Promise<SmsSendResult> {
+  const mode = smsMode();
+
+  if (mode === "disabled") {
     return {
       successful: false,
       gatewayMessageId: "",
       status: "failed",
+      permanent: false,
+      sandbox: false,
+      errorMessage: "SMS sending is disabled: set SMS_LIVE=1 (or SMS_SANDBOX=1 for a test deployment).",
+      rawPayload: {},
+    };
+  }
+
+  if (mode === "sandbox") {
+    return {
+      successful: true,
+      gatewayMessageId: `sandbox_${callbackToken.slice(0, 12)}`,
+      status: "submitted",
+      sandbox: true,
+      // Never store message content or phone numbers in delivery logs.
+      rawPayload: { mode: "sandbox" },
+    };
+  }
+
+  const cfg = config();
+  if (!cfg.token) {
+    return {
+      successful: false,
+      gatewayMessageId: "",
+      status: "failed",
+      permanent: true,
+      sandbox: false,
       errorMessage: "AFROMESSAGE_TOKEN is missing in environment configuration.",
       rawPayload: {},
     };
   }
 
-  let callbackUrl: string | undefined = undefined;
-  if (callbackToken && callbackBase) {
-    callbackUrl = `${callbackBase.replace(/\/$/, "")}/api/webhook/afromessage/callback?token=${encodeURIComponent(
-      callbackToken
-    )}`;
-  }
-
-  const payload: Record<string, unknown> = {
-    to: recipient,
-    message,
-  };
-
-  if (identifierId) payload.from = identifierId;
-  if (senderName) payload.sender = senderName;
-  if (callbackUrl) payload.callback = callbackUrl;
+  const payload: Record<string, unknown> = { to: toE164, message };
+  if (cfg.identifierId) payload.from = cfg.identifierId;
+  if (cfg.senderName) payload.sender = cfg.senderName;
+  const callback = callbackUrlFor(callbackToken);
+  if (callback) payload.callback = callback;
 
   try {
-    const res = await fetch(`${baseUrl.replace(/\/$/, "")}/send`, {
+    const res = await fetch(`${cfg.baseUrl.replace(/\/$/, "")}/send`, {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${token}`,
+        Authorization: `Bearer ${cfg.token}`,
         Accept: "application/json",
         "Content-Type": "application/json",
       },
       body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(cfg.timeoutMs),
     });
 
-    const data = await res.json();
+    const data = (await res.json().catch(() => ({}))) as Record<string, any>;
+    const safeLog = { httpStatus: res.status, acknowledge: data.acknowledge, status: data.status, id: data.response?.id ?? data.id };
 
     if (res.ok && (data.acknowledge === "success" || data.status === "success")) {
-      const msgId = data.response?.id || data.id || `afro_${Date.now()}`;
+      const msgId = data.response?.message_id || data.response?.id || data.id;
       return {
         successful: true,
-        gatewayMessageId: String(msgId),
+        gatewayMessageId: msgId ? String(msgId) : "",
         status: "submitted",
-        rawPayload: data,
+        sandbox: false,
+        rawPayload: safeLog,
       };
     }
 
-    const err = data.message || data.error || `HTTP ${res.status}`;
     return {
       successful: false,
       gatewayMessageId: "",
       status: "failed",
-      errorMessage: err,
-      rawPayload: data,
+      // 4xx other than 429 are request/config problems; retrying will not help.
+      permanent: res.status >= 400 && res.status < 500 && res.status !== 429,
+      sandbox: false,
+      errorMessage: String(data.response?.errors?.[0] || data.message || data.error || `HTTP ${res.status}`),
+      rawPayload: safeLog,
     };
   } catch (error) {
     const errMessage = error instanceof Error ? error.message : "Unknown gateway connection error";
@@ -111,6 +138,7 @@ export async function sendSms(
       successful: false,
       gatewayMessageId: "",
       status: "failed",
+      sandbox: false,
       errorMessage: errMessage,
       rawPayload: { exception: errMessage },
     };

@@ -1,11 +1,18 @@
 datasource db {
-  provider = "postgresql"
-  url      = env("DATABASE_URL")
+  provider  = "postgresql"
+  // Pooled URL for the app (e.g. Neon/Supabase pooler with ?pgbouncer=true&connection_limit=1).
+  url       = env("DATABASE_URL")
+  // Direct (unpooled) URL used by `prisma migrate`. Locally this can equal DATABASE_URL.
+  directUrl = env("DIRECT_URL")
 }
 
 generator client {
   provider = "prisma-client-js"
 }
+
+// Allowed values for the String "enum" columns below are defined in
+// lib/domain/stateMachines.ts and enforced by CHECK constraints in
+// prisma/migrations/1_integrity_hardening.
 
 model Facility {
   id           Int           @id @default(autoincrement())
@@ -19,15 +26,19 @@ model Facility {
 }
 
 model User {
-  id         Int       @id @default(autoincrement())
-  username   String    @unique
-  email      String    @unique
-  password   String
-  fullName   String
-  role       String    @default("MIDWIFE") // ADMIN, MIDWIFE, SUPERVISOR, RESEARCHER
-  facilityId Int?
-  facility   Facility? @relation(fields: [facilityId], references: [id])
-  createdAt  DateTime  @default(now())
+  id               Int       @id @default(autoincrement())
+  username         String    @unique
+  email            String    @unique
+  /// bcrypt hash. Plaintext values from before this change can no longer log in.
+  password         String
+  fullName         String
+  role             String    @default("MIDWIFE") // ADMIN, MIDWIFE, SUPERVISOR, RESEARCHER
+  active           Boolean   @default(true)
+  failedLoginCount Int       @default(0)
+  lockedUntil      DateTime?
+  facilityId       Int?
+  facility         Facility? @relation(fields: [facilityId], references: [id])
+  createdAt        DateTime  @default(now())
 }
 
 model Participant {
@@ -38,65 +49,92 @@ model Participant {
   kebele            String
   facilityId        Int
   facility          Facility           @relation(fields: [facilityId], references: [id])
+  /// Assigned only by lib/study/randomization.ts; immutable after enrolment.
   studyArm          String             @default("intervention_gain") // intervention_gain, intervention_loss, control
-  preferredLanguage String             @default("am") // am, en, gurage
-  status            String             @default("active_pregnant") // active_pregnant, postnatal, completed, opted_out, loss
+  preferredLanguage String             @default("am") // am, en
+  status            String             @default("active_pregnant") // active_pregnant, postnatal, completed, opted_out, loss, withdrawn
+  /// Staff member who obtained consent (actor label).
   consentRecordedBy String
+  consentMethod     String?
+  consentedAt       DateTime?
   enrolledAt        DateTime           @default(now())
+  withdrawnAt       DateTime?
+  withdrawnBy       String?
+  withdrawalReason  String?
   phones            ParticipantPhone[]
   pregnancies       Pregnancy[]
   appointments      Appointment[]
   outboxMessages    OutboxMessage[]
   optOuts           OptOut[]
+  allocation        AllocationSlot?
 }
 
 model ParticipantPhone {
-  id            Int             @id @default(autoincrement())
-  participantId Int
-  participant   Participant     @relation(fields: [participantId], references: [id], onDelete: Cascade)
-  numberE164    String // e.g. +251911223344
-  phoneHash     String // SHA-256 for privacy lookup
-  isPrimary     Boolean         @default(true)
-  ownerType     String          @default("self") // self, spouse, relative, other
-  failureCount  Int             @default(0)
+  id             Int             @id @default(autoincrement())
+  participantId  Int
+  participant    Participant     @relation(fields: [participantId], references: [id], onDelete: Restrict)
+  numberE164     String // e.g. +251911223344
+  phoneHash      String // SHA-256 for privacy lookup
+  /// At most one primary phone per participant (partial unique index in migration).
+  isPrimary      Boolean         @default(true)
+  ownerType      String          @default("self") // self, spouse, relative, other
+  /// Consecutive gateway failures since the last successful submission.
+  failureCount   Int             @default(0)
+  lastSuccessAt  DateTime?
   outboxMessages OutboxMessage[]
+
+  @@index([numberE164])
 }
 
 model Pregnancy {
-  id            Int         @id @default(autoincrement())
+  id            Int           @id @default(autoincrement())
   participantId Int
-  participant   Participant @relation(fields: [participantId], references: [id], onDelete: Cascade)
+  participant   Participant   @relation(fields: [participantId], references: [id], onDelete: Restrict)
   lmpDate       DateTime?
   eddDate       DateTime
-  datingMethod  String      @default("lmp") // lmp, ultrasound, fundal_height
-  riskStatus    String      @default("low") // low, high
-  outcome       String      @default("ongoing") // ongoing, live_birth, stillbirth, miscarriage
+  datingMethod  String        @default("lmp") // lmp, ultrasound, fundal_height, ethiopian_calendar
+  riskStatus    String        @default("low") // low, elevated, high
+  /// At most one "ongoing" pregnancy per participant (partial unique index in migration).
+  outcome       String        @default("ongoing") // ongoing, live_birth, stillbirth, miscarriage, other_loss
+  outcomeNote   String?
   deliveredAt   DateTime?
   deliveryPlace String?
   babies        Baby[]
+  appointments  Appointment[]
 }
 
 model Baby {
   id          Int       @id @default(autoincrement())
   pregnancyId Int
-  pregnancy   Pregnancy @relation(fields: [pregnancyId], references: [id], onDelete: Cascade)
+  pregnancy   Pregnancy @relation(fields: [pregnancyId], references: [id], onDelete: Restrict)
   babyCode    String    @unique
   name        String?
   dateOfBirth DateTime
-  status      String    @default("alive")
+  status      String    @default("alive") // alive, deceased
+  diedAt      DateTime?
 }
 
 model Appointment {
-  id                Int          @id @default(autoincrement())
+  id                Int           @id @default(autoincrement())
   participantId     Int
-  participant       Participant  @relation(fields: [participantId], references: [id], onDelete: Cascade)
-  kind              String       @default("anc") // anc, pnc
+  participant       Participant   @relation(fields: [participantId], references: [id], onDelete: Restrict)
+  pregnancyId       Int?
+  pregnancy         Pregnancy?    @relation(fields: [pregnancyId], references: [id], onDelete: Restrict)
+  kind              String        @default("anc") // anc, pnc
+  /// WHO contact number (ANC 1-8 / PNC 1-4). Null for legacy rows.
+  contactNumber     Int?
   scheduledFor      DateTime
-  status            String       @default("scheduled") // scheduled, attended, missed, rescheduled, cancelled
+  status            String        @default("scheduled") // scheduled, attended, missed, rescheduled, cancelled
+  attendedAt        DateTime?
   recordedBy        String?
-  rescheduledFromId Int?
+  /// Each appointment can be rescheduled into at most one successor.
+  rescheduledFromId Int?          @unique
+  rescheduledFrom   Appointment?  @relation("Reschedule", fields: [rescheduledFromId], references: [id], onDelete: Restrict)
+  rescheduledTo     Appointment?  @relation("Reschedule")
   notes             String?
-  createdAt         DateTime     @default(now())
+  createdAt         DateTime      @default(now())
+
+  @@index([status, scheduledFor])
 }
 
 model MessageTemplate {
@@ -109,32 +147,38 @@ model MessageTemplate {
   pncDayFrom     Int?
   pncDayTo       Int?
   riskFilter     String?
-  approvalStatus String            @default("approved")
+  approvalStatus String            @default("draft") // draft, in_review, approved, retired
+  createdBy      String?
+  approvedBy     String?
   variants       TemplateVariant[]
 }
 
 model TemplateVariant {
   id             Int             @id @default(autoincrement())
   templateId     Int
-  template       MessageTemplate @relation(fields: [templateId], references: [id], onDelete: Cascade)
+  template       MessageTemplate @relation(fields: [templateId], references: [id], onDelete: Restrict)
   language       String          @default("am")
   framing        String          @default("gain") // gain, loss, neutral
   body           String
   segmentCount   Int             @default(1)
   outboxMessages OutboxMessage[]
+
+  @@unique([templateId, language, framing])
 }
 
 model OutboxMessage {
   id             Int              @id @default(autoincrement())
   participantId  Int
-  participant    Participant      @relation(fields: [participantId], references: [id], onDelete: Cascade)
+  participant    Participant      @relation(fields: [participantId], references: [id], onDelete: Restrict)
   phoneId        Int
-  phone          ParticipantPhone @relation(fields: [phoneId], references: [id])
+  phone          ParticipantPhone @relation(fields: [phoneId], references: [id], onDelete: Restrict)
   variantId      Int?
-  variant        TemplateVariant? @relation(fields: [variantId], references: [id])
+  variant        TemplateVariant? @relation(fields: [variantId], references: [id], onDelete: Restrict)
   idempotencyKey String           @unique
   scheduledAt    DateTime
-  status         String           @default("pending") // pending, queued, submitted, sent, delivered, failed, cancelled
+  status         String           @default("pending") // pending, queued, sending, submitted, sent, delivered, failed, cancelled
+  /// Set when a dispatcher run claims the row (status -> sending).
+  claimedAt      DateTime?
   attempts       Int              @default(0)
   gatewayMsgId   String?
   callbackToken  String           @unique
@@ -144,14 +188,19 @@ model OutboxMessage {
   deliveredAt    DateTime?
   failureReason  String?
   deliveryEvents DeliveryEvent[]
+
+  @@index([status, scheduledAt])
+  @@index([gatewayMsgId])
 }
 
 model DeliveryEvent {
   id           Int           @id @default(autoincrement())
   outboxId     Int
-  outbox       OutboxMessage @relation(fields: [outboxId], references: [id], onDelete: Cascade)
+  outbox       OutboxMessage @relation(fields: [outboxId], references: [id], onDelete: Restrict)
   rawStatus    String
   mappedStatus String
+  /// False when the event arrived out of order and did not change the message status.
+  applied      Boolean       @default(true)
   rawPayload   Json
   receivedAt   DateTime      @default(now())
 }
@@ -159,8 +208,40 @@ model DeliveryEvent {
 model OptOut {
   id            Int         @id @default(autoincrement())
   participantId Int
-  participant   Participant @relation(fields: [participantId], references: [id], onDelete: Cascade)
+  participant   Participant @relation(fields: [participantId], references: [id], onDelete: Restrict)
   source        String      @default("sms_reply")
   reason        String?
   optedOutAt    DateTime    @default(now())
+}
+
+/// Pre-generated permuted-block randomisation sequence. A slot is consumed by
+/// exactly one participant; rows are never deleted, so the allocation log is the
+/// table itself.
+model AllocationSlot {
+  id            Int          @id @default(autoincrement())
+  stratum       String
+  blockId       String
+  position      Int
+  arm           String
+  participantId Int?         @unique
+  participant   Participant? @relation(fields: [participantId], references: [id], onDelete: Restrict)
+  createdAt     DateTime     @default(now())
+  assignedAt    DateTime?
+  assignedBy    String?
+
+  @@unique([blockId, position])
+  @@index([stratum, participantId])
+}
+
+/// Append-only record of who did what to which record.
+model AuditEvent {
+  id       Int      @id @default(autoincrement())
+  at       DateTime @default(now())
+  actor    String
+  action   String
+  entity   String
+  entityId String
+  details  Json?
+
+  @@index([entity, entityId])
 }

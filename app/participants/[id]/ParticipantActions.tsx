@@ -59,7 +59,7 @@ export function ParticipantActions({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           action: "record_loss",
-          outcome: lossOutcome,
+          outcome: lossOutcome, // matches ParticipantActionBody in lib/api/contracts.ts
         }),
       });
       if (!res.ok) throw new Error("Failed to record loss");

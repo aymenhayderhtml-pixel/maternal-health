@@ -1,5 +1,6 @@
 import prisma from "@/lib/prisma";
 import { calculateGestationalAge } from "@/lib/ethiopianCalendar";
+import { computeCascade, computeIndicators } from "@/lib/reports/indicators";
 import {
   ReportsClient,
   BenchmarkRow,
@@ -9,135 +10,94 @@ import {
 
 export const dynamic = "force-dynamic";
 
-const MILESTONE_LABELS = [
-  "ANC 1 (16w)",
-  "ANC 2 (20w)",
-  "ANC 3 (26w)",
-  "ANC 4 (30w)",
-  "ANC 5 (34w)",
-  "ANC 6 (36w)",
-  "ANC 7 (38w)",
-  "ANC 8 (42w)",
-  "PNC 1 (48h)",
-  "PNC 2 (7-14d)",
-  "PNC 3 (6w)",
-];
+// NOTE: whoTarget / edhsBaseline values below are display targets carried over
+// from the original design. Cite their source (WHO 2016 ANC guideline, EDHS 2016 /
+// EMDHS 2019) or remove them before publishing reports.
 
 export default async function ReportsPage() {
+  const now = new Date();
   const participants = await prisma.participant.findMany({
     include: {
-      pregnancies: { orderBy: { id: "desc" }, take: 1 },
+      pregnancies: { orderBy: { id: "desc" } },
       appointments: { orderBy: { scheduledFor: "asc" } },
-      outboxMessages: true,
+      outboxMessages: { select: { status: true, gatewayMsgId: true } },
     },
   });
-  const activeWomen = participants.filter((p) =>
-    ["active_pregnant", "postnatal"].includes(p.status)
-  ).length;
-  const optedOutCount = participants.filter((p) => p.status === "opted_out").length;
-
-  const allApts = participants.flatMap((p) => p.appointments);
-  const ancApts = allApts.filter((a) => a.kind === "anc");
-  const attendedAnc = ancApts.filter((a) => a.status === "attended").length;
-  const missedApts = allApts.filter((a) => a.status === "missed");
-  const tracedMissed = missedApts.filter((a) => a.status === "rescheduled").length;
-
-  const allPregs = participants.flatMap((p) => p.pregnancies);
-  const deliveredPregs = allPregs.filter((pr) => pr.deliveredAt !== null);
-  const facilityBirths = deliveredPregs.filter((pr) => Boolean(pr.deliveryPlace)).length;
-  const anc4Count = participants.filter(
-    (p) =>
-      p.pregnancies[0]?.deliveredAt &&
-      p.appointments.filter((a) => a.kind === "anc" && a.status === "attended").length >= 4
-  ).length;
-  const anc8Count = participants.filter(
-    (p) =>
-      p.pregnancies[0]?.deliveredAt &&
-      p.appointments.filter((a) => a.kind === "anc" && a.status === "attended").length >= 8
-  ).length;
-
-  const pncAttended = allApts.filter((a) => a.kind === "pnc" && a.status === "attended").length;
-  const allSms = participants.flatMap((p) => p.outboxMessages);
-  const deliveredSms = allSms.filter((m) =>
-    ["sent", "delivered", "submitted"].includes(m.status)
-  ).length;
-
-  const pct = (num: number, den: number) =>
-    den > 0 ? Math.min(100, Math.round((num / den) * 1000) / 10) : 0;
+  const ind = computeIndicators(participants, now);
 
   const benchmarks: BenchmarkRow[] = [
     {
-      label: "ANC Contacts On Time (attended ≤ 7 days of scheduled date)",
+      label: `ANC contacts attended on time (≤ 7 days of scheduled date), among contacts due`,
       shortLabel: "ANC On-Time (≤ 7d)",
-      numerator: attendedAnc,
-      denominator: ancApts.length,
-      ratePct: pct(attendedAnc, ancApts.length),
+      numerator: ind.ancOnTime.numerator,
+      denominator: ind.ancOnTime.denominator,
+      ratePct: ind.ancOnTime.ratePct,
       whoTarget: 80,
       whoTargetDisplay: "80%",
       edhsBaseline: 34,
       edhsDisplay: "34%",
     },
     {
-      label: "Women with ≥ 4 ANC Contacts by Delivery",
+      label: "Women with ≥ 4 ANC contacts by delivery",
       shortLabel: "≥ 4 ANC Contacts",
-      numerator: anc4Count,
-      denominator: deliveredPregs.length,
-      ratePct: pct(anc4Count, deliveredPregs.length),
+      numerator: ind.anc4.numerator,
+      denominator: ind.anc4.denominator,
+      ratePct: ind.anc4.ratePct,
       whoTarget: 85,
       whoTargetDisplay: "85%",
       edhsBaseline: 43,
       edhsDisplay: "43%",
     },
     {
-      label: "Women with ≥ 8 ANC Contacts (WHO 2016 Guideline)",
+      label: "Women with ≥ 8 ANC contacts (WHO 2016 guideline)",
       shortLabel: "≥ 8 ANC Contacts",
-      numerator: anc8Count,
-      denominator: deliveredPregs.length,
-      ratePct: pct(anc8Count, deliveredPregs.length),
+      numerator: ind.anc8.numerator,
+      denominator: ind.anc8.denominator,
+      ratePct: ind.anc8.ratePct,
       whoTarget: 60,
       whoTargetDisplay: "60%",
       edhsBaseline: 18,
       edhsDisplay: "18%",
     },
     {
-      label: "Missed Visits Followed Up / Traced (≤ 7 days)",
+      label: "Missed visits followed up (rescheduled or attended within 7 days)",
       shortLabel: "Missed Visits Followed Up",
-      numerator: tracedMissed,
-      denominator: missedApts.length,
-      ratePct: pct(tracedMissed, missedApts.length),
+      numerator: ind.missedFollowedUp.numerator,
+      denominator: ind.missedFollowedUp.denominator,
+      ratePct: ind.missedFollowedUp.ratePct,
       whoTarget: 75,
       whoTargetDisplay: "75%",
       edhsBaseline: 25,
       edhsDisplay: "25%",
     },
     {
-      label: "Institutional / Facility Births Share",
+      label: "Facility births, among deliveries with a recorded place",
       shortLabel: "Facility Births Share",
-      numerator: facilityBirths,
-      denominator: deliveredPregs.length,
-      ratePct: pct(facilityBirths, deliveredPregs.length),
+      numerator: ind.facilityBirths.numerator,
+      denominator: ind.facilityBirths.denominator,
+      ratePct: ind.facilityBirths.ratePct,
       whoTarget: 90,
       whoTargetDisplay: "90%",
       edhsBaseline: 48,
       edhsDisplay: "48%",
     },
     {
-      label: "PNC Contact within 7 Days of Birth",
+      label: "PNC contact attended within 7 days of birth",
       shortLabel: "PNC within 7 Days",
-      numerator: pncAttended,
-      denominator: deliveredPregs.length,
-      ratePct: pct(pncAttended, deliveredPregs.length),
+      numerator: ind.pncWithin7.numerator,
+      denominator: ind.pncWithin7.denominator,
+      ratePct: ind.pncWithin7.ratePct,
       whoTarget: 85,
       whoTargetDisplay: "85%",
       edhsBaseline: 34,
       edhsDisplay: "34%",
     },
     {
-      label: "SMS Telephony Delivery Rate",
+      label: "SMS confirmed delivered (delivery report received), among real gateway sends",
       shortLabel: "SMS Telephony Delivery",
-      numerator: deliveredSms,
-      denominator: allSms.length,
-      ratePct: pct(deliveredSms, allSms.length),
+      numerator: ind.smsDelivery.numerator,
+      denominator: ind.smsDelivery.denominator,
+      ratePct: ind.smsDelivery.ratePct,
       whoTarget: 95,
       whoTargetDisplay: "95%",
       edhsBaseline: 88,
@@ -146,9 +106,9 @@ export default async function ReportsPage() {
     {
       label: "Participant SMS Opt-Out Rate",
       shortLabel: "SMS Opt-Out Rate",
-      numerator: optedOutCount,
-      denominator: participants.length,
-      ratePct: pct(optedOutCount, participants.length),
+      numerator: ind.optOut.numerator,
+      denominator: ind.optOut.denominator,
+      ratePct: ind.optOut.ratePct,
       whoTarget: null,
       whoTargetDisplay: "< 5%",
       edhsBaseline: null,
@@ -156,32 +116,8 @@ export default async function ReportsPage() {
     },
   ];
 
-  // Build 11-milestone cascade (8 ANC + 3 PNC)
-  const cascade: CascadeMilestone[] = MILESTONE_LABELS.map((label, idx) => {
-    const isAnc = idx < 8;
-    const slotIndex = isAnc ? idx : idx - 8;
-    let scheduled = 0;
-    let attended = 0;
-    let pending = 0;
-    let missed = 0;
-    for (const p of participants) {
-      const list = p.appointments.filter((a) => a.kind === (isAnc ? "anc" : "pnc"));
-      const apt = list[slotIndex];
-      if (!apt) continue;
-      scheduled++;
-      if (apt.status === "attended") attended++;
-      else if (apt.status === "missed") missed++;
-      else pending++;
-    }
-    return {
-      label,
-      scheduled,
-      attended,
-      pending,
-      missed,
-      retentionPct: pct(attended, scheduled),
-    };
-  });
+  // Care-continuum cascade by WHO contact number (8 ANC + 4 PNC).
+  const cascade: CascadeMilestone[] = computeCascade(participants, now);
 
   // Gestational & Risk Stratification
   const buckets = {
@@ -194,7 +130,7 @@ export default async function ReportsPage() {
 
   for (const p of participants) {
     const preg = p.pregnancies[0];
-    const isHigh = preg?.riskStatus === "high";
+    const isHigh = preg?.riskStatus === "high" || preg?.riskStatus === "elevated";
     if (p.status === "postnatal") {
       if (isHigh) buckets.pncHigh++;
       else buckets.pncStd++;
@@ -268,15 +204,15 @@ export default async function ReportsPage() {
       facilitySubtitle="Wolkite University Specialized Hospital (WUSH-001)"
       generatedAt={generatedAt}
       kpis={{
-        activeWomen,
-        ancOnTimePct: pct(attendedAnc, ancApts.length),
-        ancAttended: attendedAnc,
-        ancTotal: ancApts.length,
-        facilityBirthPct: pct(facilityBirths, deliveredPregs.length),
-        facilityBirths,
-        totalBirths: deliveredPregs.length,
-        pnc7dPct: pct(pncAttended, deliveredPregs.length),
-        pnc7dCount: pncAttended,
+        activeWomen: ind.activeWomen,
+        ancOnTimePct: ind.ancOnTime.ratePct,
+        ancAttended: ind.ancOnTime.numerator,
+        ancTotal: ind.ancOnTime.denominator,
+        facilityBirthPct: ind.facilityBirths.ratePct,
+        facilityBirths: ind.facilityBirths.numerator,
+        totalBirths: ind.facilityBirths.denominator,
+        pnc7dPct: ind.pncWithin7.ratePct,
+        pnc7dCount: ind.pncWithin7.numerator,
       }}
       benchmarks={benchmarks}
       cascade={cascade}

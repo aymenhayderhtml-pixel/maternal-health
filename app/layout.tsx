@@ -7,24 +7,12 @@ import { ThemeToggle } from "@/components/ThemeToggle";
 import { LanguageToggle } from "@/components/LanguageToggle";
 import { I18nTextTranslator } from "@/components/I18nTextTranslator";
 import { LogoutButton } from "@/components/LogoutButton";
+import { SESSION_COOKIE, verifySession } from "@/lib/auth/session";
 
 export const metadata: Metadata = {
   title: "Maternal & Newborn Care",
   description: "Automated SMS Reminder System for Maternal and Newborn Health",
 };
-
-function parseSessionUser(raw: string | undefined): { username: string; role: string } | null {
-  if (!raw || !raw.includes(".")) return null;
-  try {
-    const payloadB64 = raw.split(".")[0];
-    const json = Buffer.from(payloadB64, "base64url").toString("utf-8");
-    const parsed = JSON.parse(json);
-    if (parsed?.username) return { username: String(parsed.username), role: String(parsed.role || "ADMIN") };
-    return null;
-  } catch {
-    return null;
-  }
-}
 
 export default async function RootLayout({
   children,
@@ -32,12 +20,13 @@ export default async function RootLayout({
   children: React.ReactNode;
 }>) {
   const cookieStore = await cookies();
-  const sessionUser = parseSessionUser(cookieStore.get("mnh_session")?.value);
+  // Only a cryptographically verified session renders the signed-in chrome.
+  const sessionUser = await verifySession(cookieStore.get(SESSION_COOKIE)?.value).catch(() => null);
 
   return (
     <html lang="en" suppressHydrationWarning>
       <head>
-        <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes" />
         <meta name="theme-color" content="#0f766e" />
         <link rel="preconnect" href="https://fonts.googleapis.com" />
         <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />
@@ -68,7 +57,7 @@ export default async function RootLayout({
 
                 <div className="header-divider" />
 
-                <NavLinks />
+                <NavLinks restricted={sessionUser.role === "RESEARCHER"} />
               </div>
 
               <div className="header-actions">

@@ -9,7 +9,7 @@ async function main() {
   console.log(`Facilities: ${facilities}`);
   console.log(`Message Templates: ${templates}`);
   console.log(`Participants: ${participants}`);
-  console.log(`Sample Phone: ${phones?.numberE164}`);
+  console.log(`Participant phones on file: ${phones ? "yes" : "no"}`);
   await prisma.$disconnect();
 }
 

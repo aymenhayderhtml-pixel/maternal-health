@@ -27,7 +27,8 @@ const LABELS = {
   },
 };
 
-export function NavLinks() {
+/** `restricted` = RESEARCHER sessions, which may only open aggregate views. */
+export function NavLinks({ restricted = false }: { restricted?: boolean }) {
   const pathname = usePathname();
   const [lang, setLang] = useState<"en" | "am">("en");
 
@@ -56,6 +57,7 @@ export function NavLinks() {
 
   return (
     <nav className="nav-links" aria-label="Primary Navigation">
+      {!restricted && (
       <Link href="/" className={`nav-item ${isToday ? "active" : ""}`}>
         <svg className="icon-svg sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
           <rect x="3" y="4" width="18" height="18" rx="2" ry="2" />
@@ -65,7 +67,9 @@ export function NavLinks() {
         </svg>
         <span>{t.today}</span>
       </Link>
+      )}
 
+      {!restricted && (
       <Link href="/participants" className={`nav-item ${isDirectory ? "active" : ""}`}>
         <svg className="icon-svg sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
           <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
@@ -75,6 +79,7 @@ export function NavLinks() {
         </svg>
         <span>{t.directory}</span>
       </Link>
+      )}
 
       <Link href="/dashboard" className={`nav-item ${isDashboard ? "active" : ""}`}>
         <svg className="icon-svg sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
@@ -85,13 +90,16 @@ export function NavLinks() {
         <span>{t.dashboard}</span>
       </Link>
 
+      {!restricted && (
       <Link href="/outbox" className={`nav-item ${isSmsLog ? "active" : ""}`}>
         <svg className="icon-svg sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
           <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
         </svg>
         <span>{t.smsLog}</span>
       </Link>
+      )}
 
+      {!restricted && (
       <Link href="/messages" className={`nav-item ${isTemplates ? "active" : ""}`}>
         <svg className="icon-svg sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
           <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
@@ -101,6 +109,7 @@ export function NavLinks() {
         </svg>
         <span>{t.templates}</span>
       </Link>
+      )}
 
       <Link href="/reports" className={`nav-item ${isReports ? "active" : ""}`}>
         <svg className="icon-svg sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">

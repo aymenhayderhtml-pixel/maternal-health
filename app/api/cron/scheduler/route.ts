@@ -1,36 +1,38 @@
 import { NextResponse } from "next/server";
-import { planSchedules, dispatchPendingMessages } from "@/lib/scheduler/dispatcher";
+import { safeEqual } from "@/lib/auth/session";
+import { runSchedulerCycle } from "@/lib/scheduler/run";
 
 export const dynamic = "force-dynamic";
+// Vercel Hobby allows up to 60s; the dispatcher stops itself at ~45s and the
+// next trigger continues where it left off.
+export const maxDuration = 60;
 
-export async function GET(request: Request) {
+/**
+ * Called by Vercel Cron (daily, plan + dispatch) and optionally by an external
+ * trigger every 15-30 minutes with ?mode=dispatch to drain retries and the
+ * evening send window. Both must send `Authorization: Bearer $CRON_SECRET`
+ * (Vercel Cron does this automatically when CRON_SECRET is set).
+ */
+async function handle(request: Request) {
+  const secret = process.env.CRON_SECRET;
+  if (!secret || secret.length < 16) {
+    console.error("CRON_SECRET is not configured; refusing to run the scheduler.");
+    return NextResponse.json({ error: "Scheduler is not configured." }, { status: 503 });
+  }
+  const auth = request.headers.get("authorization") ?? "";
+  if (!safeEqual(auth, `Bearer ${secret}`)) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+
   try {
-    const authHeader = request.headers.get("authorization");
-    // If CRON_SECRET is configured, enforce it
-    if (process.env.CRON_SECRET && authHeader !== `Bearer ${process.env.CRON_SECRET}`) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    }
-
-    const planResult = await planSchedules();
-    const dispatched = await dispatchPendingMessages();
-
-    return NextResponse.json({
-      status: "success",
-      timestamp: new Date().toISOString(),
-      planned: (planResult.educationalQueued || 0) + (planResult.remindersQueued || 0),
-      dispatched: dispatched.sent,
-      failed: dispatched.failed,
-      retried: dispatched.retried,
-    });
-  } catch (error: any) {
+    const mode = new URL(request.url).searchParams.get("mode");
+    const result = await runSchedulerCycle({ plan: mode !== "dispatch", budgetMs: 45_000 });
+    return NextResponse.json({ status: "success", ...result });
+  } catch (error) {
     console.error("Cron scheduler error:", error);
-    return NextResponse.json(
-      { status: "error", message: error?.message || "Internal scheduler failure" },
-      { status: 500 }
-    );
+    return NextResponse.json({ status: "error", message: "Internal scheduler failure" }, { status: 500 });
   }
 }
 
-export async function POST(request: Request) {
-  return GET(request);
-}
+export const GET = handle;
+export const POST = handle;

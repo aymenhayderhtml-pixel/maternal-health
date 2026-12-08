@@ -181,6 +181,7 @@ export function RegisterMotherForm({
           altPhone,
           phoneOwner,
           consentMethod,
+          consentConfirmed: smsConsent,
           calendarType,
           datingMethod,
           gregDate,

@@ -121,7 +121,7 @@ export function ReportsClient({
               >
                 <a href={`/api/reports/export?format=xlsx${facilityQuery}`} className="dropdown-link" onClick={() => setExportOpen(false)}>
                   <div>
-                    <div style={{ fontWeight: 500, color: "var(--text-primary)", fontSize: "0.8125rem" }}>Excel Workbook (.xlsx)</div>
+                    <div style={{ fontWeight: 500, color: "var(--text-primary)", fontSize: "0.8125rem" }}>Indicators for Excel (.csv)</div>
                     <div style={{ fontSize: "0.75rem", color: "var(--text-secondary)" }}>Multi-sheet indicators &amp; microdata</div>
                   </div>
                 </a>
@@ -179,7 +179,7 @@ export function ReportsClient({
             <div className="metric-label">ANC contacts on time</div>
           </div>
           <div className="metric-sub tabular-nums">
-            {kpis.ancTotal > 0 ? `${kpis.ancAttended} / ${kpis.ancTotal} contacts attended` : "No data yet"}
+            {kpis.ancTotal > 0 ? `${kpis.ancAttended} / ${kpis.ancTotal} due contacts attended on time` : "No data yet"}
           </div>
         </div>
         <div className="metric-card">

@@ -3,12 +3,15 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import { ANC_CONTACT_WEEKS, PNC_CONTACTS, inferAncContactNumber } from "@/lib/clinical/schedule";
 
 export interface SerializedAppointment {
   id: number;
   kind: string;
   scheduledFor: string;
   status: string;
+  /** WHO contact number (ANC 1-8 / PNC 1-4); null for legacy rows. */
+  contactNumber: number | null;
   recordedBy: string | null;
   notes: string | null;
 }
@@ -73,23 +76,12 @@ export interface ParticipantWorkspaceProps {
   outboxMessages: SerializedOutbox[];
 }
 
-const ANC_SCHEDULE = [
-  { num: 1, week: 16 },
-  { num: 2, week: 20 },
-  { num: 3, week: 26 },
-  { num: 4, week: 30 },
-  { num: 5, week: 34 },
-  { num: 6, week: 36 },
-  { num: 7, week: 38 },
-  { num: 8, week: 42 },
-];
+// Shared with the server: lib/clinical/schedule.ts (WHO 2016 ANC / WHO PNC).
+const ANC_SCHEDULE = ANC_CONTACT_WEEKS.map((week, i) => ({ num: i + 1, week }));
+const PNC_SCHEDULE = PNC_CONTACTS.map((c) => ({ num: c.number, label: c.label, day: c.day }));
 
-const PNC_SCHEDULE = [
-  { num: 1, label: "24h", day: 1 },
-  { num: 2, label: "3d", day: 3 },
-  { num: 3, label: "7-14d", day: 10 },
-  { num: 4, label: "6w", day: 42 },
-];
+/** Superseded/cancelled visits never occupy a continuum slot. */
+const isLiveVisit = (a: SerializedAppointment) => a.status !== "rescheduled" && a.status !== "cancelled";
 
 function maskPhone(phone: string): string {
   if (phone.length <= 6) return phone;
@@ -116,20 +108,9 @@ function formatDatingMethod(method: string | null): string {
   return method || "LMP";
 }
 
-function getAncSlotIdx(scheduledForIso: string, eddIso: string | null | undefined): number {
-  if (!eddIso) return 0;
-  const weeksBeforeEdd = (new Date(eddIso).getTime() - new Date(scheduledForIso).getTime()) / (1000 * 3600 * 24 * 7);
-  const gaAtVisit = 40 - weeksBeforeEdd;
-  let bestIdx = 0;
-  let bestDiff = Infinity;
-  for (let i = 0; i < ANC_SCHEDULE.length; i++) {
-    const diff = Math.abs(ANC_SCHEDULE[i].week - gaAtVisit);
-    if (diff < bestDiff) {
-      bestDiff = diff;
-      bestIdx = i;
-    }
-  }
-  return bestIdx;
+function getAncSlotIdx(apt: Pick<SerializedAppointment, "scheduledFor" | "contactNumber">, eddIso: string | null | undefined): number {
+  if (apt.contactNumber) return apt.contactNumber - 1;
+  return inferAncContactNumber(new Date(apt.scheduledFor), eddIso ? new Date(eddIso) : null) - 1;
 }
 
 export function ParticipantWorkspace({
@@ -258,7 +239,7 @@ export function ParticipantWorkspace({
 
   // Build full 8-slot WHO ANC schedule (merging DB appointments + projected WHO dates)
   const fullAncTimeline: Array<SerializedAppointment & { slotIdx: number }> = ANC_SCHEDULE.map((node, idx) => {
-    const existing = ancVisits.find((a) => getAncSlotIdx(a.scheduledFor, pregnancy?.eddIso) === idx);
+    const existing = ancVisits.filter(isLiveVisit).find((a) => getAncSlotIdx(a, pregnancy?.eddIso) === idx);
     if (existing) return { ...existing, slotIdx: idx };
     const projectedDate = pregnancy?.eddIso
       ? new Date(new Date(pregnancy.eddIso).getTime() - (40 - node.week) * 7 * 24 * 3600 * 1000)
@@ -268,6 +249,7 @@ export function ParticipantWorkspace({
       kind: "anc",
       scheduledFor: projectedDate.toISOString(),
       status: "scheduled",
+      contactNumber: idx + 1,
       recordedBy: null,
       notes: null,
       slotIdx: idx,
@@ -287,10 +269,10 @@ export function ParticipantWorkspace({
         new Date(nextVisit.scheduledFor) < new Date(new Date().setHours(0, 0, 0, 0)))
   );
 
-  const nextAncSlotIdx = nextVisit?.kind === "anc" ? getAncSlotIdx(nextVisit.scheduledFor, pregnancy?.eddIso) : -1;
+  const nextAncSlotIdx = nextVisit?.kind === "anc" ? getAncSlotIdx(nextVisit, pregnancy?.eddIso) : -1;
   const nextAncLabel =
     nextVisit?.kind === "anc"
-      ? `ANC Contact ${nextAncSlotIdx + 1} (${ANC_SCHEDULE[nextAncSlotIdx]?.week || 26} weeks)`
+      ? `ANC Contact ${nextAncSlotIdx + 1} (${nextAncSlotIdx === 0 ? "≤12" : ANC_SCHEDULE[nextAncSlotIdx]?.week} weeks)`
       : nextVisit
       ? `PNC Contact`
       : null;
@@ -325,16 +307,23 @@ export function ParticipantWorkspace({
     }
   }
 
-  async function handleDelete() {
-    if (!confirm(`Permanently delete ${participant.fullName} (${participant.publicCode})?`)) return;
+  async function handleWithdraw() {
+    const reason = prompt(
+      `Withdraw ${participant.fullName} (${participant.publicCode}) from the study?\n\nAll messaging stops and open appointments are cancelled. The study record is kept.\n\nReason for withdrawal:`
+    );
+    if (reason === null) return;
     setSubmitting(true);
     try {
-      const res = await fetch(`/api/mothers/${participant.id}`, { method: "DELETE" });
-      if (!res.ok) throw new Error("Failed to delete record");
+      const res = await fetch(`/api/mothers/${participant.id}`, {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reason }),
+      });
+      if (!res.ok) throw new Error((await res.json().catch(() => null))?.error || "Failed to withdraw participant");
       router.push("/participants");
       router.refresh();
     } catch (err: unknown) {
-      alert(err instanceof Error ? err.message : "Failed to delete");
+      alert(err instanceof Error ? err.message : "Failed to withdraw");
       setSubmitting(false);
     }
   }
@@ -447,10 +436,10 @@ export function ParticipantWorkspace({
               className="dropdown-item text-danger"
               onClick={() => {
                 setMenuOpen(false);
-                handleDelete();
+                handleWithdraw();
               }}
             >
-              <span>Delete Record...</span>
+              <span>Withdraw from study...</span>
             </button>
           </div>
         )}
@@ -784,7 +773,7 @@ export function ParticipantWorkspace({
                         >
                           {attended ? "✓" : isMissedNode ? "!" : node.num}
                         </div>
-                        <span className="c-step-label tabular-nums">{node.week}w</span>
+                        <span className="c-step-label tabular-nums">{node.num === 1 ? "≤12" : node.week}w</span>
                         {matchedApt && (
                           <span style={{ fontSize: "0.625rem", color: "var(--text-muted)" }}>
                             {new Date(matchedApt.scheduledFor).toLocaleDateString("en-US", { month: "short", day: "numeric" })}
@@ -807,7 +796,8 @@ export function ParticipantWorkspace({
                   </div>
 
                   {PNC_SCHEDULE.map((node, i) => {
-                    const matchedPnc = pncVisits[i];
+                    const livePnc = pncVisits.filter(isLiveVisit);
+                    const matchedPnc = livePnc.find((v) => v.contactNumber === node.num) ?? (livePnc.some((v) => v.contactNumber) ? undefined : livePnc[i]);
                     const attended = Boolean(matchedPnc && matchedPnc.status === "attended");
                     return (
                       <div key={node.num} className="c-step-item">
@@ -858,7 +848,7 @@ export function ParticipantWorkspace({
                   const isNext = nextVisit?.id === visit.id;
                   const slotIdx = visit.slotIdx;
                   const ancNum = slotIdx + 1;
-                  const targetWk = ANC_SCHEDULE[slotIdx]?.week;
+                  const targetWk = slotIdx === 0 ? "≤12" : ANC_SCHEDULE[slotIdx]?.week;
                   return (
                     <div
                       key={visit.id}
@@ -1327,14 +1317,14 @@ export function ParticipantWorkspace({
                   value={visitModal.contactType}
                   onChange={(e) => setVisitModal((v) => ({ ...v, contactType: e.target.value }))}
                 >
-                  <option value="anc_1">ANC Contact 1 (16 weeks)</option>
+                  <option value="anc_1">ANC Contact 1 (≤12 weeks)</option>
                   <option value="anc_2">ANC Contact 2 (20 weeks)</option>
                   <option value="anc_3">ANC Contact 3 (26 weeks)</option>
                   <option value="anc_4">ANC Contact 4 (30 weeks)</option>
                   <option value="anc_5">ANC Contact 5 (34 weeks)</option>
                   <option value="anc_6">ANC Contact 6 (36 weeks)</option>
                   <option value="anc_7">ANC Contact 7 (38 weeks)</option>
-                  <option value="anc_8">ANC Contact 8 (42 weeks)</option>
+                  <option value="anc_8">ANC Contact 8 (40 weeks)</option>
                   <option value="pnc_1">PNC 1 (Within 24h)</option>
                   <option value="pnc_2">PNC 2 (Day 3)</option>
                   <option value="pnc_3">PNC 3 (Day 7–14)</option>
@@ -1549,15 +1539,21 @@ export function ParticipantWorkspace({
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                postAction({ action: "record_loss", outcome: lossOutcome }, () => setShowLossModal(false));
+                postAction({ action: "record_loss", outcome: delivered ? "neonatal_death" : lossOutcome }, () => setShowLossModal(false));
               }}
             >
               <div className="form-group">
                 <label className="form-label">Outcome Type</label>
                 <select className="form-select" value={lossOutcome} onChange={(e) => setLossOutcome(e.target.value)}>
-                  <option value="miscarriage">Miscarriage</option>
-                  <option value="stillbirth">Stillbirth</option>
-                  <option value="neonatal_loss">Neonatal Loss</option>
+                  {delivered ? (
+                    <option value="neonatal_death">Neonatal death</option>
+                  ) : (
+                    <>
+                      <option value="miscarriage">Miscarriage</option>
+                      <option value="stillbirth">Stillbirth</option>
+                      <option value="other_loss">Other pregnancy loss</option>
+                    </>
+                  )}
                 </select>
               </div>
               <div style={{ display: "flex", justifyContent: "flex-end", gap: "8px", marginTop: "16px" }}>

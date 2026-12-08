@@ -1,4 +1,7 @@
 import Link from "next/link";
+import { ANC_CONTACT_WEEKS, inferAncContactNumber } from "@/lib/clinical/schedule";
+import { effectiveAppointmentStatus, missedAppointmentWhere } from "@/lib/domain/appointments";
+import { startOfDayEAT } from "@/lib/time/eat";
 import { prisma } from "@/lib/prisma";
 import { calculateGestationalAge } from "@/lib/ethiopianCalendar";
 
@@ -19,34 +22,28 @@ function getRelativeDayLabel(targetDate: Date, now: Date): string {
   return `is in ${diffDays} days`;
 }
 
-const ANC_WEEKS = [16, 20, 26, 30, 34, 36, 38, 42];
+// Shared WHO 2016 schedule (lib/clinical/schedule.ts).
+const ANC_WEEKS = ANC_CONTACT_WEEKS;
 
-function getAncSlotIndex(scheduledFor: Date, eddDate: Date | null | undefined): number {
-  if (!eddDate) return 0;
-  const weeksBeforeEdd = (eddDate.getTime() - scheduledFor.getTime()) / (1000 * 3600 * 24 * 7);
-  const gaAtVisit = 40 - weeksBeforeEdd;
-  let bestIdx = 0;
-  let bestDiff = Infinity;
-  for (let i = 0; i < ANC_WEEKS.length; i++) {
-    const diff = Math.abs(ANC_WEEKS[i] - gaAtVisit);
-    if (diff < bestDiff) {
-      bestDiff = diff;
-      bestIdx = i;
-    }
-  }
-  return bestIdx;
+function getAncSlotIndex(
+  apt: { scheduledFor: Date; contactNumber?: number | null },
+  eddDate: Date | null | undefined
+): number {
+  if (apt.contactNumber) return apt.contactNumber - 1;
+  return inferAncContactNumber(apt.scheduledFor, eddDate) - 1;
 }
 
 function buildAncStatuses(
-  appointments: Array<{ id: number; scheduledFor: Date; status: string }>,
+  appointments: Array<{ id: number; scheduledFor: Date; status: string; contactNumber?: number | null }>,
   eddDate: Date | null | undefined,
   overrideId?: number,
   overrideStatus?: string
 ): string[] {
   const slots = new Array(8).fill("");
   for (const a of appointments) {
-    const idx = getAncSlotIndex(a.scheduledFor, eddDate);
-    slots[idx] = a.id === overrideId && overrideStatus ? overrideStatus : a.status;
+    if (a.status === "rescheduled" || a.status === "cancelled") continue;
+    const idx = getAncSlotIndex(a, eddDate);
+    slots[idx] = a.id === overrideId && overrideStatus ? overrideStatus : effectiveAppointmentStatus(a);
   }
   return slots;
 }
@@ -159,7 +156,7 @@ function GestationalTracker({
 
 export default async function TodayPage() {
   const now = new Date();
-  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const startOfToday = startOfDayEAT(now);
   const nextWeek = new Date(startOfToday.getTime() + 7 * 24 * 3600 * 1000);
 
   const [
@@ -193,12 +190,7 @@ export default async function TodayPage() {
       take: 20,
     }),
     prisma.appointment.findMany({
-      where: {
-        OR: [
-          { status: "missed" },
-          { status: "scheduled", scheduledFor: { lt: startOfToday } },
-        ],
-      },
+      where: missedAppointmentWhere(now),
       include: {
         participant: {
           include: {
@@ -240,7 +232,9 @@ export default async function TodayPage() {
       orderBy: { scheduledFor: "asc" },
       take: 25,
     }),
-    prisma.outboxMessage.count({ where: { status: "failed" } }),
+    prisma.outboxMessage.count({
+      where: { status: "failed", participant: { status: { in: ["active_pregnant", "postnatal"] } } },
+    }),
   ]);
 
   const missingCount = missingOutcomes.length;
@@ -496,7 +490,7 @@ export default async function TodayPage() {
                 const lastSms = apt.participant.outboxMessages[0];
                 const daysAgo = Math.max(1, Math.floor((startOfToday.getTime() - apt.scheduledFor.getTime()) / (1000 * 3600 * 24)));
                 const dueShort = apt.scheduledFor.toLocaleDateString("en-US", { month: "short", day: "numeric" });
-                const contactNum = getAncSlotIndex(apt.scheduledFor, preg?.eddDate) + 1;
+                const contactNum = getAncSlotIndex(apt, preg?.eddDate) + 1;
                 const ancStatuses = buildAncStatuses(
                   apt.participant.appointments,
                   preg?.eddDate,
@@ -588,7 +582,7 @@ export default async function TodayPage() {
               const lastSms = apt.participant.outboxMessages[0];
               const dobAge = getAgeYears(apt.participant.dateOfBirth, now);
               const dueShort = apt.scheduledFor.toLocaleDateString("en-US", { month: "short", day: "numeric" });
-              const contactNum = getAncSlotIndex(apt.scheduledFor, preg?.eddDate) + 1;
+              const contactNum = getAncSlotIndex(apt, preg?.eddDate) + 1;
               const ancStatuses = buildAncStatuses(apt.participant.appointments, preg?.eddDate);
 
               return (

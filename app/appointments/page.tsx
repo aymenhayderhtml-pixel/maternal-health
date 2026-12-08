@@ -1,6 +1,9 @@
 import Link from "next/link";
 import prisma from "@/lib/prisma";
 import { AppointmentTableActions } from "./AppointmentTableActions";
+import type { Prisma } from "@prisma/client";
+import { effectiveAppointmentStatus, missedAppointmentWhere } from "@/lib/domain/appointments";
+import { endOfDayEAT, startOfDayEAT } from "@/lib/time/eat";
 
 export const dynamic = "force-dynamic";
 
@@ -13,21 +16,17 @@ export default async function AppointmentsListPage({ searchParams }: Props) {
   const currentFilter = params.filter || "all";
 
   const now = new Date();
-  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const todayEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59);
+  const todayStart = startOfDayEAT(now);
+  const todayEnd = endOfDayEAT(now);
   const next72h = new Date(now.getTime() + 72 * 3600 * 1000);
 
-  const where: any = {};
+  let where: Prisma.AppointmentWhereInput = {};
   if (currentFilter === "today") {
-    where.scheduledFor = { gte: todayStart, lte: todayEnd };
+    where = { scheduledFor: { gte: todayStart, lte: todayEnd } };
   } else if (currentFilter === "scheduled") {
-    where.status = "scheduled";
-    where.scheduledFor = { gte: now, lte: next72h };
+    where = { status: "scheduled", scheduledFor: { gte: now, lte: next72h } };
   } else if (currentFilter === "missed") {
-    where.OR = [
-      { status: "missed" },
-      { status: "scheduled", scheduledFor: { lt: now } },
-    ];
+    where = missedAppointmentWhere(now);
   }
 
   const appointments = await prisma.appointment.findMany({
@@ -97,8 +96,8 @@ export default async function AppointmentsListPage({ searchParams }: Props) {
             </thead>
             <tbody>
               {appointments.map((apt) => {
-                const isOverdue = apt.status === "scheduled" && apt.scheduledFor < now;
-                const displayStatus = isOverdue ? "missed" : apt.status;
+                const displayStatus = effectiveAppointmentStatus(apt, now);
+                const isOverdue = displayStatus === "missed" && apt.status === "scheduled";
                 const ph =
                   apt.participant.phones.find((p) => p.isPrimary) ||
                   apt.participant.phones[0];

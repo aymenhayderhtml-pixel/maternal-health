@@ -22,7 +22,7 @@ export default function LoginPage() {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Sign in failed");
-      router.push("/");
+      router.push(typeof data.redirectTo === "string" ? data.redirectTo : "/");
       router.refresh();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Sign in failed");

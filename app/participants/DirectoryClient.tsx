@@ -50,6 +50,7 @@ export function DirectoryClient({
   const [sortAsc, setSortAsc] = useState(true);
   const [openMenuId, setOpenMenuId] = useState<number | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<DirectoryParticipantRow | null>(null);
+  const [withdrawReason, setWithdrawReason] = useState("");
   const [deleting, setDeleting] = useState(false);
 
   useEffect(() => {
@@ -74,12 +75,18 @@ export function DirectoryClient({
     if (!deleteTarget) return;
     setDeleting(true);
     try {
-      const res = await fetch(`/api/mothers/${deleteTarget.id}`, { method: "DELETE" });
-      if (!res.ok) throw new Error("Failed to delete record");
+      // Soft withdrawal: the study record is kept (see withdrawParticipant).
+      const res = await fetch(`/api/mothers/${deleteTarget.id}`, {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reason: withdrawReason }),
+      });
+      if (!res.ok) throw new Error((await res.json().catch(() => null))?.error || "Failed to withdraw participant");
       setDeleteTarget(null);
+      setWithdrawReason("");
       router.refresh();
     } catch (err: unknown) {
-      alert(err instanceof Error ? err.message : "Failed to delete record");
+      alert(err instanceof Error ? err.message : "Failed to withdraw participant");
     } finally {
       setDeleting(false);
     }
@@ -395,7 +402,7 @@ export function DirectoryClient({
                           <polyline points="3 6 5 6 21 6" />
                           <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
                         </svg>
-                        <span>Delete Record...</span>
+                        <span>Withdraw from study...</span>
                       </button>
                     </div>
                   )}
@@ -421,14 +428,24 @@ export function DirectoryClient({
                 </svg>
               </div>
               <h3 style={{ margin: 0, fontSize: "1.125rem", fontWeight: 700, color: "var(--text-primary)" }}>
-                Delete Participant Record
+                Withdraw Participant
               </h3>
             </div>
             <p style={{ fontSize: "0.875rem", color: "var(--text-secondary)", lineHeight: 1.5, margin: "0 0 16px 0" }}>
-              Are you sure you want to permanently delete{" "}
+              Withdraw{" "}
               <strong style={{ color: "var(--text-primary)" }}>{deleteTarget.fullName}</strong>{" "}
-              (<span style={{ fontFamily: "monospace" }}>{deleteTarget.publicCode}</span>)? All scheduled appointments and SMS dispatches will be removed.
+              (<span style={{ fontFamily: "monospace" }}>{deleteTarget.publicCode}</span>) from the study? All messaging stops and open
+              appointments are cancelled. The study record and its history are kept.
             </p>
+            <div className="form-group" style={{ marginBottom: "16px" }}>
+              <label className="form-label">Reason for withdrawal</label>
+              <input
+                className="form-input"
+                value={withdrawReason}
+                onChange={(e) => setWithdrawReason(e.target.value)}
+                placeholder="e.g. participant request, moved away"
+              />
+            </div>
             <div style={{ display: "flex", justifyContent: "flex-end", gap: "10px" }}>
               <button
                 type="button"
@@ -445,7 +462,7 @@ export function DirectoryClient({
                 disabled={deleting}
                 onClick={confirmDelete}
               >
-                {deleting ? "Deleting..." : "Confirm Delete"}
+                {deleting ? "Withdrawing..." : "Confirm Withdrawal"}
               </button>
             </div>
           </div>

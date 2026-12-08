@@ -1,20 +1,35 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { processOptOut, processPregnancyLoss } from "@/lib/scheduler/dispatcher";
-import { recordDelivery, recordVisit, updatePrimaryPhone } from "@/lib/domain/clinicalActions";
-import { DomainError } from "@/lib/domain/stateMachines";
+import {
+  processOptOut,
+  queueManualSms,
+  recordDelivery,
+  recordLoss,
+  recordVisit,
+  updatePrimaryPhone,
+  withdrawParticipant,
+} from "@/lib/domain/clinicalActions";
 import { calculateGestationalAge, calculatePostnatalAge } from "@/lib/clinical/gestational-age";
 import { gregorianToEthiopian, formatEthiopianDate } from "@/lib/calendar/ethiopian";
-import { sendSms } from "@/lib/sms/afromessage";
-import { calculateSmsSegments } from "@/lib/sms/ucs2-segment-counter";
+import { sendOutboxNow } from "@/lib/scheduler/dispatcher";
+import { actorLabel, requirePermission } from "@/lib/auth/guard";
+import { ParticipantActionBody, WithdrawBody } from "@/lib/api/contracts";
+import { handleRouteError, parseBody } from "@/lib/http";
+import { framingFor } from "@/lib/study/arms";
 
 export const dynamic = "force-dynamic";
+
+function parseId(raw: string): number | null {
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
 
 export async function GET(
   request: Request,
   props: { params: Promise<{ id: string }> }
 ) {
   try {
+    await requirePermission("clinical:read");
     const params = await props.params;
     const participantId = parseInt(params.id, 10);
     if (isNaN(participantId)) {
@@ -87,8 +102,8 @@ export async function GET(
           protocol: "postnatal",
           postnatalAge: pna,
           birthDate: dob.toISOString().split("T")[0],
-          outcome: activePregnancy.outcome || "Live Birth",
-          deliveryPlace: activePregnancy.deliveryPlace || "Health Center",
+          outcome: activePregnancy.outcome,
+          deliveryPlace: activePregnancy.deliveryPlace,
           babies: activePregnancy.babies,
           eddGregorian: edd ? edd.toISOString().split("T")[0] : null,
           eddEthiopian: eddEth ? formatEthiopianDate(eddEth.year, eddEth.month, eddEth.day) : "N/A",
@@ -145,7 +160,8 @@ export async function GET(
           scheduledFor: m.scheduledAt,
           sentAt: m.sentAt,
           status: m.status,
-          deliveryStatus: m.deliveryEvents[0]?.mappedStatus || m.status,
+          // The message row is the source of truth; out-of-order events are logged but not applied.
+          deliveryStatus: m.status,
           templateCode: m.variant?.template.code || "CUSTOM",
           clinicalStage: m.variant?.template.stream || "antenatal",
           gatewayMessageId: m.gatewayMsgId,
@@ -155,7 +171,7 @@ export async function GET(
         ? {
             id: activePregnancy.id,
             status: participant.status,
-            framingVariant: participant.studyArm.includes("loss") ? "loss" : "gain",
+            framingVariant: framingFor(participant.studyArm, "educational"),
             estimatedDeliveryDate: activePregnancy.eddDate,
             deliveredAt: activePregnancy.deliveredAt,
             deliveryPlace: activePregnancy.deliveryPlace,
@@ -166,8 +182,7 @@ export async function GET(
       clinicalMetrics,
     });
   } catch (error: any) {
-    console.error("GET /api/mothers/[id] error:", error);
-    return NextResponse.json({ error: error?.message || "Failed to load participant" }, { status: 500 });
+    return handleRouteError(error, "GET /api/mothers/[id]");
   }
 }
 
@@ -176,145 +191,63 @@ export async function POST(
   props: { params: Promise<{ id: string }> }
 ) {
   try {
-    const params = await props.params;
-    const participantId = parseInt(params.id, 10);
-    if (isNaN(participantId)) {
+    const actor = await requirePermission("clinical:write");
+    const participantId = parseId((await props.params).id);
+    if (!participantId) {
       return NextResponse.json({ error: "Invalid participant ID" }, { status: 400 });
     }
+    const label = actorLabel(actor);
+    const body = await parseBody(request, ParticipantActionBody);
 
-    const body = await request.json();
-    const {
-      action,
-      deliveryDate,
-      deliveryPlace,
-      babyName,
-      lossReason,
-      customMessage,
-      appointmentId,
-      contactType,
-      visitKind,
-      visitDate,
-      visitTime,
-      attendedDate,
-      attendedTime,
-      attendanceStatus,
-      notes,
-      phoneNumber,
-      ownerType,
-    } = body;
+    switch (body.action) {
+      case "record_delivery":
+        await recordDelivery({ participantId, ...body, actor: label });
+        return NextResponse.json({ success: true, message: "Delivery recorded successfully" });
 
-    // 1. Record Delivery
-    if (action === "record_delivery") {
-      await recordDelivery({ participantId, deliveryDate, deliveryPlace, babyName });
-      return NextResponse.json({ success: true, message: "Delivery recorded successfully" });
-    }
-
-    // 2. Record Sensitive Loss
-    if (action === "record_loss") {
-      await processPregnancyLoss(participantId, lossReason || "Clinician recorded pregnancy loss");
-      return NextResponse.json({
-        success: true,
-        message: "Sensitive loss protocol activated. All scheduled messages cancelled immediately.",
-      });
-    }
-
-    // 3. Opt-Out
-    if (action === "opt_out") {
-      await processOptOut(participantId, "web_ui", "Staff recorded participant opt-out request");
-      return NextResponse.json({ success: true, message: "Participant successfully opted out" });
-    }
-
-    // 4. Send Custom / Immediate SMS
-    if (action === "send_sms") {
-      if (!customMessage || !customMessage.trim()) {
-        return NextResponse.json({ error: "Message text cannot be empty" }, { status: 400 });
-      }
-
-      const participant = await prisma.participant.findUnique({
-        where: { id: participantId },
-        include: { phones: { where: { isPrimary: true } } },
-      });
-      if (!participant) {
-        return NextResponse.json({ error: "Participant not found" }, { status: 404 });
-      }
-      if (["opted_out", "loss"].includes(participant.status)) {
-        return NextResponse.json(
-          { error: `Cannot send SMS while participant status is "${participant.status}".` },
-          { status: 409 }
-        );
-      }
-
-      const phone = participant.phones[0];
-      if (!phone) {
-        return NextResponse.json({ error: "No primary phone registered for this mother" }, { status: 400 });
-      }
-
-      const segments = calculateSmsSegments(customMessage.trim());
-      const sendResult = await sendSms(phone.numberE164, customMessage.trim());
-
-      const outbox = await prisma.outboxMessage.create({
-        data: {
+      case "record_loss":
+        await recordLoss({
           participantId,
-          phoneId: phone.id,
-          messageContent: customMessage.trim(),
-          segments: segments.segmentCount,
-          status: sendResult.successful ? "sent" : "failed",
-          scheduledAt: new Date(),
-          sentAt: sendResult.successful ? new Date() : null,
-          gatewayMsgId: sendResult.gatewayMessageId || null,
-          failureReason: sendResult.errorMessage || null,
-          idempotencyKey: `MANUAL_SMS_${participantId}_${Date.now()}`,
-          callbackToken: `manual_token_${Date.now()}`,
-          deliveryEvents: sendResult.successful
-            ? {
-                create: {
-                  rawStatus: "SENT",
-                  mappedStatus: "sent",
-                  rawPayload: { gatewayId: sendResult.gatewayMessageId },
-                },
-              }
-            : undefined,
-        },
-      });
+          outcome: body.outcome === "neonatal_death" ? undefined : body.outcome,
+          note: body.note,
+          babyId: body.babyId,
+          actor: label,
+        });
+        return NextResponse.json({
+          success: true,
+          message: "Sensitive loss protocol activated. All scheduled messages cancelled immediately.",
+        });
 
-      return NextResponse.json({
-        success: sendResult.successful,
-        messageId: sendResult.gatewayMessageId,
-        outboxId: outbox.id,
-        error: sendResult.errorMessage,
-      });
-    }
+      case "opt_out":
+        await processOptOut(participantId, "web_ui", label, body.reason || "Staff recorded participant opt-out request");
+        return NextResponse.json({ success: true, message: "Participant successfully opted out" });
 
-    // 5. Record Clinical Encounter / Visit
-    if (action === "record_visit") {
-      const apt = await recordVisit({
-        participantId,
-        appointmentId: appointmentId ? Number(appointmentId) : null,
-        contactType,
-        visitKind,
-        visitDate,
-        visitTime,
-        attendedDate,
-        attendedTime,
-        attendanceStatus,
-        notes,
-      });
-      return NextResponse.json({ success: true, appointment: apt });
-    }
+      case "send_sms": {
+        const outboxId = await queueManualSms(participantId, body.customMessage, label);
+        const outcome = await sendOutboxNow(outboxId);
+        const msg = await prisma.outboxMessage.findUnique({
+          where: { id: outboxId },
+          select: { status: true, gatewayMsgId: true, failureReason: true },
+        });
+        return NextResponse.json({
+          success: outcome === "submitted",
+          outboxId,
+          status: msg?.status,
+          messageId: msg?.gatewayMsgId,
+          error: outcome === "submitted" ? undefined : msg?.failureReason || "Message was not sent.",
+        });
+      }
 
-    // 6. Update Primary Phone Number
-    if (action === "update_phone") {
-      await updatePrimaryPhone({ participantId, phoneNumber, ownerType });
-      return NextResponse.json({ success: true });
-    }
+      case "record_visit": {
+        const apt = await recordVisit({ participantId, ...body, actor: label });
+        return NextResponse.json({ success: true, appointment: apt });
+      }
 
-    return NextResponse.json({ error: "Invalid action" }, { status: 400 });
-  } catch (error: any) {
-    if (error instanceof DomainError) {
-      return NextResponse.json({ error: error.message }, { status: error.statusCode });
+      case "update_phone":
+        await updatePrimaryPhone({ participantId, phoneNumber: body.phoneNumber, ownerType: body.ownerType, actor: label });
+        return NextResponse.json({ success: true });
     }
-    console.error("POST /api/mothers/[id] error:", error);
-    return NextResponse.json({ error: error?.message || "Failed to update participant" }, { status: 500 });
+  } catch (error) {
+    return handleRouteError(error, "POST /api/mothers/[id]");
   }
 }
 
@@ -325,20 +258,25 @@ export async function PATCH(
   return POST(request, props);
 }
 
+/**
+ * Withdraws the participant (soft delete). Study records are never destroyed;
+ * the old hard delete cascaded away appointments, SMS logs and opt-out records.
+ */
 export async function DELETE(
-  _request: Request,
+  request: Request,
   props: { params: Promise<{ id: string }> }
 ) {
   try {
-    const params = await props.params;
-    const participantId = parseInt(params.id, 10);
-    if (isNaN(participantId)) {
+    const actor = await requirePermission("participant:withdraw");
+    const participantId = parseId((await props.params).id);
+    if (!participantId) {
       return NextResponse.json({ error: "Invalid participant ID" }, { status: 400 });
     }
-    await prisma.participant.delete({ where: { id: participantId } });
-    return NextResponse.json({ success: true });
-  } catch (error: any) {
-    console.error("DELETE /api/mothers/[id] error:", error);
-    return NextResponse.json({ error: error?.message || "Failed to delete participant" }, { status: 500 });
+    const text = await request.text();
+    const body = WithdrawBody.parse(text ? JSON.parse(text) : undefined);
+    await withdrawParticipant(participantId, actorLabel(actor), body?.reason);
+    return NextResponse.json({ success: true, status: "withdrawn" });
+  } catch (error) {
+    return handleRouteError(error, "DELETE /api/mothers/[id]");
   }
 }

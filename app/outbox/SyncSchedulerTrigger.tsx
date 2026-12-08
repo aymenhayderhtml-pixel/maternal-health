@@ -18,7 +18,11 @@ export function SyncSchedulerTrigger() {
         method: "POST",
       });
       const data = await res.json();
-      setMessage(data.message || `Dispatched ${data.dispatched ?? 0} reminders.`);
+      setMessage(
+        res.ok
+          ? data.message || `Planned ${data.planned ?? 0}, dispatched ${data.dispatched ?? 0} messages.`
+          : data.error || "Scheduler run failed."
+      );
       router.refresh();
     } catch {
       setMessage("Error executing scheduler cycle.");

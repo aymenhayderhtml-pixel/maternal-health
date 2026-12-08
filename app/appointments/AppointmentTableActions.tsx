@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { useRouter } from "next/navigation";
+import type { AppointmentPatchBody } from "@/lib/api/contracts";
 
 export function AppointmentTableActions({
   appointmentId,
@@ -25,12 +26,9 @@ export function AppointmentTableActions({
       const res = await fetch(`/api/appointments`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          appointmentId,
-          action: "attended",
-        }),
+        body: JSON.stringify({ id: Number(appointmentId), action: "attend" } satisfies AppointmentPatchBody),
       });
-      if (!res.ok) throw new Error("Failed to mark as attended");
+      if (!res.ok) throw new Error((await res.json().catch(() => null))?.error || "Failed to mark as attended");
       router.refresh();
     } catch (err: any) {
       alert(err.message || "Failed to update appointment");
@@ -46,13 +44,9 @@ export function AppointmentTableActions({
       const res = await fetch(`/api/appointments`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          appointmentId,
-          action: "reschedule",
-          newDate,
-        }),
+        body: JSON.stringify({ id: Number(appointmentId), action: "reschedule", newDate } satisfies AppointmentPatchBody),
       });
-      if (!res.ok) throw new Error("Failed to reschedule");
+      if (!res.ok) throw new Error((await res.json().catch(() => null))?.error || "Failed to reschedule");
       setShowReschedule(false);
       router.refresh();
     } catch (err: any) {

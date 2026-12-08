@@ -1,529 +1,461 @@
+import crypto from "crypto";
+import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { calculateGestationalAge, calculatePostnatalAge, isOverdue } from "@/lib/clinical/gestational-age";
+import { PNC_FOLLOW_UP_DAYS } from "@/lib/clinical/schedule";
 import { calculateSmsSegments } from "@/lib/sms/ucs2-segment-counter";
-import { sendSms } from "@/lib/sms/afromessage";
-import { assertParticipantTransition } from "@/lib/domain/stateMachines";
-import crypto from "crypto";
+import { sendSms, smsMode } from "@/lib/sms/afromessage";
+import { framingFor, MessageStream } from "@/lib/study/arms";
+import { missedCutoff } from "@/lib/domain/appointments";
+import { completeFollowUp } from "@/lib/domain/clinicalActions";
+import { HALTED_PARTICIPANT_STATUSES } from "@/lib/domain/stateMachines";
+import { transitionOutbox } from "@/lib/domain/transitions";
+import { nextSendWindow } from "./sendWindow";
+
+export { getNextSendWindow, nextSendWindow } from "./sendWindow";
+
+export const MAX_SEND_ATTEMPTS = 3;
+/** A phone with this many consecutive gateway failures is treated as unreachable. */
+export const PHONE_UNREACHABLE_AFTER = 3;
+/** A row stuck in "sending" longer than this belongs to a crashed/timed-out run. */
+export const STALE_CLAIM_MINUTES = 15;
+const RETRY_DELAYS_MIN = [15, 45];
 
 export interface PlanSchedulesResult {
-  educationalQueued: number;
-  remindersQueued: number;
+  /** Rows actually inserted this run. The *Candidates counts include rows already queued earlier (deduplicated by idempotency key). */
+  totalQueued: number;
+  educationalCandidates: number;
+  reminderCandidates: number;
+  rescheduleCandidates: number;
   overdueFlagged: number;
   missedFlagged: number;
+  completed: number;
+  /** Arm policy says this participant gets no message of this kind (e.g. control). */
+  skippedByArmPolicy: number;
+  /** No approved template variant in the exact language + framing. */
+  skippedNoVariant: number;
+  skippedNoPhone: number;
 }
 
 export interface DispatchMessagesResult {
+  mode: ReturnType<typeof smsMode>;
   sent: number;
   failed: number;
   retried: number;
+  cancelled: number;
+  staleRecovered: number;
+  /** True when the time budget ran out before the queue was drained. */
+  truncated: boolean;
 }
 
-/**
- * Calculates the next preferred dispatch window (8:00 AM - 10:00 AM or 7:00 PM Addis Ababa Time).
- */
-export function getNextSendWindow(now: Date = new Date()): Date {
-  // Convert to East Africa Time (UTC+3)
-  const eatOffset = 3 * 60;
-  const localTime = new Date(now.getTime() + (now.getTimezoneOffset() + eatOffset) * 60000);
-  const hour = localTime.getHours();
+type ApprovedTemplate = Prisma.MessageTemplateGetPayload<{ include: { variants: true } }>;
 
-  const target = new Date(localTime);
-  target.setMinutes(0);
-  target.setSeconds(0);
-  target.setMilliseconds(0);
+interface PlanContext {
+  asOf: Date;
+  templates: ApprovedTemplate[];
+  rows: Prisma.OutboxMessageCreateManyInput[];
+  result: PlanSchedulesResult;
+}
 
-  if (hour < 8) {
-    target.setHours(8);
-  } else if (hour >= 8 && hour < 10) {
-    return now; // Active morning window
-  } else if (hour < 19) {
-    target.setHours(19);
-  } else {
-    // After 7:00 PM, queue for next morning 8:00 AM
-    target.setDate(target.getDate() + 1);
-    target.setHours(8);
+function pickVariant(template: ApprovedTemplate, language: string, framing: string) {
+  // Exact match only: never fall back to another framing or language.
+  return template.variants.find((v) => v.language === language && v.framing === framing) ?? null;
+}
+
+function queueRow(
+  ctx: PlanContext,
+  params: {
+    participantId: number;
+    phoneId: number | undefined;
+    idempotencyKey: string;
+    variant: { id: number; body: string };
   }
+) {
+  if (!params.phoneId) {
+    ctx.result.skippedNoPhone++;
+    return false;
+  }
+  ctx.rows.push({
+    participantId: params.participantId,
+    phoneId: params.phoneId,
+    variantId: params.variant.id,
+    idempotencyKey: params.idempotencyKey,
+    scheduledAt: nextSendWindow(ctx.asOf),
+    status: "pending",
+    callbackToken: crypto.randomBytes(24).toString("base64url"),
+    segments: calculateSmsSegments(params.variant.body).segmentCount,
+    messageContent: params.variant.body,
+  });
+  return true;
+}
 
-  // Convert back to UTC date
-  return new Date(target.getTime() - (now.getTimezoneOffset() + eatOffset) * 60000);
+function resolveStreamMessage(
+  ctx: PlanContext,
+  mother: { studyArm: string; preferredLanguage: string },
+  stream: MessageStream,
+  template: ApprovedTemplate | undefined
+) {
+  const framing = framingFor(mother.studyArm, stream);
+  if (!framing) {
+    ctx.result.skippedByArmPolicy++;
+    return null;
+  }
+  const variant = template ? pickVariant(template, mother.preferredLanguage || "am", framing) : null;
+  if (!variant) {
+    ctx.result.skippedNoVariant++;
+    return null;
+  }
+  return variant;
 }
 
 /**
- * Plans educational and reminder schedules for all active cohort participants.
+ * Plans educational messages, 72-hour reminders and missed-visit follow-ups.
+ *
+ * Idempotent and safe to run concurrently: every message has a deterministic
+ * idempotency key and rows are inserted with ON CONFLICT DO NOTHING.
+ *
+ * Pass `participantId` to plan for a single mother (used right after enrolment or
+ * delivery so a request never scans the whole cohort).
  */
-export async function planSchedules(asOf: Date = new Date()): Promise<PlanSchedulesResult> {
-  let educationalQueued = 0;
-  let remindersQueued = 0;
-  let overdueFlagged = 0;
-  let missedFlagged = 0;
+export async function planSchedules(
+  opts: { asOf?: Date; participantId?: number } = {}
+): Promise<PlanSchedulesResult> {
+  const asOf = opts.asOf ?? new Date();
+  const onlyParticipant = opts.participantId ? { id: opts.participantId } : {};
+  const result: PlanSchedulesResult = {
+    totalQueued: 0,
+    educationalCandidates: 0,
+    reminderCandidates: 0,
+    rescheduleCandidates: 0,
+    overdueFlagged: 0,
+    missedFlagged: 0,
+    completed: 0,
+    skippedByArmPolicy: 0,
+    skippedNoVariant: 0,
+    skippedNoPhone: 0,
+  };
 
-  // 1. Process Active Pregnant Participants
+  const templates = await prisma.messageTemplate.findMany({
+    where: { approvalStatus: "approved" },
+    include: { variants: true },
+    orderBy: { id: "asc" },
+  });
+  const ctx: PlanContext = { asOf, templates, rows: [], result };
+  const educational = templates.filter((t) => t.stream === "educational");
+  const firstOfStream = (stream: string) => templates.find((t) => t.stream === stream);
+
+  // 1. Antenatal education: once per pregnancy per template.
   const pregnantMothers = await prisma.participant.findMany({
-    where: { status: "active_pregnant" },
+    where: { ...onlyParticipant, status: "active_pregnant" },
     include: {
-      pregnancies: { orderBy: { id: "desc" }, take: 1 },
-      phones: true,
-      facility: true,
+      pregnancies: { where: { outcome: "ongoing" }, take: 1 },
+      phones: { where: { isPrimary: true } },
     },
   });
 
   for (const mother of pregnantMothers) {
     const pregnancy = mother.pregnancies[0];
-    if (!pregnancy || !pregnancy.eddDate) continue;
-
-    // Check overdue (> EDD + 14 days)
+    if (!pregnancy) continue;
     if (isOverdue(pregnancy.eddDate, asOf)) {
-      overdueFlagged++;
+      result.overdueFlagged++;
       continue;
     }
-
-    const ga = calculateGestationalAge(pregnancy.eddDate, asOf);
-    const currentWeek = ga.weeks;
-
-    // Find approved educational templates covering this gestational week
-    const templates = await prisma.messageTemplate.findMany({
-      where: {
-        stream: "educational",
-        approvalStatus: "approved",
-        gaFromWeeks: { lte: currentWeek },
-        gaToWeeks: { gte: currentWeek },
-      },
-      include: { variants: true },
-    });
-
-    for (const template of templates) {
-      if (template.riskFilter && template.riskFilter !== pregnancy.riskStatus) {
-        continue;
-      }
-
-      const idempotencyKey = `MOM_${mother.id}_GA_W${currentWeek}_${template.code}`;
-      const existing = await prisma.outboxMessage.findUnique({ where: { idempotencyKey } });
-      if (existing) continue;
-
-      // Select variant matching language and framing
-      const lang = mother.preferredLanguage || "am";
-      const framing = mother.studyArm === "intervention_loss" ? "loss" : "gain";
-      const variant =
-        template.variants.find((v) => v.language === lang && v.framing === framing) ||
-        template.variants.find((v) => v.language === lang) ||
-        template.variants[0];
-
+    const week = calculateGestationalAge(pregnancy.eddDate, asOf).weeks;
+    for (const template of educational) {
+      if (template.gaFromWeeks == null || template.gaToWeeks == null) continue;
+      if (week < template.gaFromWeeks || week > template.gaToWeeks) continue;
+      if (template.riskFilter && template.riskFilter !== pregnancy.riskStatus) continue;
+      const variant = resolveStreamMessage(ctx, mother, "educational", template);
       if (!variant) continue;
-
-      const phone = mother.phones.find((p) => p.isPrimary) || mother.phones[0];
-      if (!phone) continue;
-
-      const scheduledAt = getNextSendWindow(asOf);
-      const segmentInfo = calculateSmsSegments(variant.body);
-      const callbackToken = crypto.randomBytes(16).toString("hex");
-
-      await prisma.outboxMessage.create({
-        data: {
+      if (
+        queueRow(ctx, {
           participantId: mother.id,
-          phoneId: phone.id,
-          variantId: variant.id,
-          idempotencyKey,
-          scheduledAt,
-          status: "pending",
-          callbackToken,
-          segments: segmentInfo.segmentCount,
-          messageContent: variant.body,
-        },
-      });
-
-      educationalQueued++;
+          phoneId: mother.phones[0]?.id,
+          idempotencyKey: `EDU_PREG${pregnancy.id}_${template.code}`,
+          variant,
+        })
+      ) {
+        result.educationalCandidates++;
+      }
     }
   }
 
-  // 2. Process Postnatal Participants (through Day 42)
+  // 2. Postnatal education, and closing follow-up after the PNC window.
   const postnatalMothers = await prisma.participant.findMany({
-    where: { status: "postnatal" },
+    where: { ...onlyParticipant, status: "postnatal" },
     include: {
-      pregnancies: { orderBy: { id: "desc" }, take: 1 },
-      phones: true,
-      facility: true,
+      pregnancies: { where: { outcome: "live_birth" }, orderBy: { id: "desc" }, take: 1 },
+      phones: { where: { isPrimary: true } },
     },
   });
 
   for (const mother of postnatalMothers) {
     const pregnancy = mother.pregnancies[0];
-    if (!pregnancy || !pregnancy.deliveredAt) continue;
-
+    if (!pregnancy?.deliveredAt) continue;
     const pnc = calculatePostnatalAge(pregnancy.deliveredAt, asOf);
-    if (pnc.isCompleted) {
-      await prisma.participant.update({
-        where: { id: mother.id },
-        data: { status: "completed" },
-      });
+    if (pnc.days >= PNC_FOLLOW_UP_DAYS) {
+      await completeFollowUp(mother.id, "system:scheduler");
+      result.completed++;
       continue;
     }
-
-    const currentDay = pnc.days;
-    const pncTemplates = await prisma.messageTemplate.findMany({
-      where: {
-        stream: "educational",
-        approvalStatus: "approved",
-        pncDayFrom: { lte: currentDay },
-        pncDayTo: { gte: currentDay },
-      },
-      include: { variants: true },
-    });
-
-    for (const template of pncTemplates) {
-      const idempotencyKey = `MOM_${mother.id}_PNC_D${currentDay}_${template.code}`;
-      const existing = await prisma.outboxMessage.findUnique({ where: { idempotencyKey } });
-      if (existing) continue;
-
-      const lang = mother.preferredLanguage || "am";
-      const framing = mother.studyArm === "intervention_loss" ? "loss" : "gain";
-      const variant =
-        template.variants.find((v) => v.language === lang && v.framing === framing) ||
-        template.variants.find((v) => v.language === lang) ||
-        template.variants[0];
-
+    for (const template of educational) {
+      if (template.pncDayFrom == null || template.pncDayTo == null) continue;
+      if (pnc.days < template.pncDayFrom || pnc.days > template.pncDayTo) continue;
+      const variant = resolveStreamMessage(ctx, mother, "educational", template);
       if (!variant) continue;
-      const phone = mother.phones.find((p) => p.isPrimary) || mother.phones[0];
-      if (!phone) continue;
-
-      const scheduledAt = getNextSendWindow(asOf);
-      const segmentInfo = calculateSmsSegments(variant.body);
-      const callbackToken = crypto.randomBytes(16).toString("hex");
-
-      await prisma.outboxMessage.create({
-        data: {
+      if (
+        queueRow(ctx, {
           participantId: mother.id,
-          phoneId: phone.id,
-          variantId: variant.id,
-          idempotencyKey,
-          scheduledAt,
-          status: "pending",
-          callbackToken,
-          segments: segmentInfo.segmentCount,
-          messageContent: variant.body,
-        },
-      });
-
-      educationalQueued++;
+          phoneId: mother.phones[0]?.id,
+          idempotencyKey: `EDU_PREG${pregnancy.id}_${template.code}`,
+          variant,
+        })
+      ) {
+        result.educationalCandidates++;
+      }
     }
   }
 
-  // 3. Process ANC / PNC 72-Hour Appointment Reminders
-  const windowStart = asOf;
-  const windowEnd = new Date(asOf.getTime() + 72 * 60 * 60 * 1000);
-
-  const upcomingAppointments = await prisma.appointment.findMany({
+  // 3. 72-hour reminders for upcoming visits.
+  const upcoming = await prisma.appointment.findMany({
     where: {
       status: "scheduled",
-      scheduledFor: { gte: windowStart, lte: windowEnd },
-      participant: { status: { in: ["active_pregnant", "postnatal"] } },
+      scheduledFor: { gte: asOf, lte: new Date(asOf.getTime() + 72 * 3600 * 1000) },
+      participant: { ...onlyParticipant, status: { in: ["active_pregnant", "postnatal"] } },
     },
-    include: {
-      participant: { include: { phones: true, facility: true } },
-    },
+    include: { participant: { include: { phones: { where: { isPrimary: true } } } } },
   });
 
-  for (const apt of upcomingAppointments) {
-    const mother = apt.participant;
-    const idempotencyKey = `MOM_${mother.id}_REMIND_APT_${apt.id}_72H`;
-    const existing = await prisma.outboxMessage.findUnique({ where: { idempotencyKey } });
-    if (existing) continue;
-
-    const stream = apt.kind === "pnc" ? "pnc_reminder" : "anc_reminder";
-    const template = await prisma.messageTemplate.findFirst({
-      where: { stream, approvalStatus: "approved" },
-      include: { variants: true },
-    });
-
-    const lang = mother.preferredLanguage || "am";
-    const variant = template?.variants.find((v) => v.language === lang) || template?.variants[0];
-
-    let content = variant?.body;
-    if (!content) {
-      content = `ማስታወሻ፡ የጤና ቀጠሮዎ በቅርቡ ነው። እባክዎ በቀጠሮዎ ቀን ወደ ${mother.facility?.name || "ጤና ጣቢያ"} ይምጡ።`;
+  for (const apt of upcoming) {
+    const stream: MessageStream = apt.kind === "pnc" ? "pnc_reminder" : "anc_reminder";
+    const variant = resolveStreamMessage(ctx, apt.participant, stream, firstOfStream(stream));
+    if (!variant) continue;
+    if (
+      queueRow(ctx, {
+        participantId: apt.participantId,
+        phoneId: apt.participant.phones[0]?.id,
+        idempotencyKey: `REMIND_APT${apt.id}_72H`,
+        variant,
+      })
+    ) {
+      result.reminderCandidates++;
     }
-
-    const phone = mother.phones.find((p) => p.isPrimary) || mother.phones[0];
-    if (!phone) continue;
-
-    const scheduledAt = getNextSendWindow(asOf);
-    const segmentInfo = calculateSmsSegments(content);
-    const callbackToken = crypto.randomBytes(16).toString("hex");
-
-    await prisma.outboxMessage.create({
-      data: {
-        participantId: mother.id,
-        phoneId: phone.id,
-        variantId: variant?.id,
-        idempotencyKey,
-        scheduledAt,
-        status: "pending",
-        callbackToken,
-        segments: segmentInfo.segmentCount,
-        messageContent: content,
-      },
-    });
-
-    remindersQueued++;
   }
 
-  // 4. Detect Missed Appointments & Queue Rescheduling SMS
-  const missedCutoff = new Date(asOf.getTime() - 24 * 60 * 60 * 1000);
-  const pastDueAppointments = await prisma.appointment.findMany({
+  // 4. Persist missed visits (single definition: lib/domain/appointments.ts) and
+  //    queue a follow-up message. The status change is a compare-and-set so a
+  //    visit recorded as attended concurrently is never overwritten.
+  const pastDue = await prisma.appointment.findMany({
     where: {
       status: "scheduled",
-      scheduledFor: { lt: missedCutoff },
-      participant: { status: { in: ["active_pregnant", "postnatal"] } },
+      scheduledFor: { lt: missedCutoff(asOf) },
+      participant: { ...onlyParticipant, status: { in: ["active_pregnant", "postnatal"] } },
     },
-    include: {
-      participant: { include: { phones: true, facility: true } },
-    },
+    include: { participant: { include: { phones: { where: { isPrimary: true } } } } },
   });
 
-  for (const missedApt of pastDueAppointments) {
-    await prisma.appointment.update({
-      where: { id: missedApt.id },
+  for (const apt of pastDue) {
+    const flipped = await prisma.appointment.updateMany({
+      where: { id: apt.id, status: "scheduled" },
       data: { status: "missed" },
     });
-
-    missedFlagged++;
-    const mother = missedApt.participant;
-    const rescheduleKey = `MOM_${mother.id}_RESCHEDULE_APT_${missedApt.id}`;
-    const existing = await prisma.outboxMessage.findUnique({ where: { idempotencyKey: rescheduleKey } });
-    if (existing) continue;
-
-    const reschedTemplate = await prisma.messageTemplate.findFirst({
-      where: { stream: "reschedule", approvalStatus: "approved" },
-      include: { variants: true },
-    });
-
-    const lang = mother.preferredLanguage || "am";
-    const variant = reschedTemplate?.variants.find((v) => v.language === lang) || reschedTemplate?.variants[0];
-
-    let body = variant?.body;
-    if (!body) {
-      body = `ያለፈውን የጤና ቀጠሮዎን አላገኙም። እባክዎ አዲስ የቀጠሮ ቀን ለማስያዝ ወደ ${mother.facility?.name || "ጤና ጣቢያ"} በአስቸኳይ ይምጡ።`;
+    if (flipped.count !== 1) continue;
+    result.missedFlagged++;
+    const variant = resolveStreamMessage(ctx, apt.participant, "reschedule", firstOfStream("reschedule"));
+    if (!variant) continue;
+    if (
+      queueRow(ctx, {
+        participantId: apt.participantId,
+        phoneId: apt.participant.phones[0]?.id,
+        idempotencyKey: `RESCHEDULE_APT${apt.id}`,
+        variant,
+      })
+    ) {
+      result.rescheduleCandidates++;
     }
-
-    const phone = mother.phones.find((p) => p.isPrimary) || mother.phones[0];
-    if (!phone) continue;
-
-    const scheduledAt = getNextSendWindow(asOf);
-    const segmentInfo = calculateSmsSegments(body);
-    const callbackToken = crypto.randomBytes(16).toString("hex");
-
-    await prisma.outboxMessage.create({
-      data: {
-        participantId: mother.id,
-        phoneId: phone.id,
-        variantId: variant?.id,
-        idempotencyKey: rescheduleKey,
-        scheduledAt,
-        status: "pending",
-        callbackToken,
-        segments: segmentInfo.segmentCount,
-        messageContent: body,
-      },
-    });
   }
 
-  return {
-    educationalQueued,
-    remindersQueued,
-    overdueFlagged,
-    missedFlagged,
+  if (ctx.rows.length > 0) {
+    // ON CONFLICT DO NOTHING: rows another run already planned are skipped.
+    const created = await prisma.outboxMessage.createMany({ data: ctx.rows, skipDuplicates: true });
+    result.totalQueued = created.count;
+  }
+
+  return result;
+}
+
+function retryAt(attempts: number, now: Date): Date {
+  const delayMin = RETRY_DELAYS_MIN[Math.min(attempts - 1, RETRY_DELAYS_MIN.length - 1)];
+  return nextSendWindow(new Date(now.getTime() + delayMin * 60 * 1000));
+}
+
+/**
+ * Sends one already-claimed ("sending") message and records the outcome.
+ * Returns the final status written.
+ */
+async function deliverClaimed(id: number): Promise<"submitted" | "queued" | "failed" | "cancelled"> {
+  const msg = await prisma.outboxMessage.findUnique({
+    where: { id },
+    include: { phone: true, participant: { select: { status: true } } },
+  });
+  if (!msg || msg.status !== "sending") return "cancelled";
+
+  // Re-check halting conditions AFTER the claim, so an opt-out that landed while
+  // this run was working through its batch still stops the message.
+  if ((HALTED_PARTICIPANT_STATUSES as readonly string[]).includes(msg.participant.status)) {
+    await transitionOutbox(prisma, id, "cancelled", { failureReason: `Participant status is ${msg.participant.status}.` }, { from: ["sending"] });
+    return "cancelled";
+  }
+  if (!msg.phone?.numberE164) {
+    await transitionOutbox(prisma, id, "failed", { failureReason: "No valid E.164 phone number." }, { from: ["sending"] });
+    return "failed";
+  }
+  if (msg.phone.failureCount >= PHONE_UNREACHABLE_AFTER) {
+    await transitionOutbox(
+      prisma,
+      id,
+      "failed",
+      { failureReason: `Phone unreachable after ${PHONE_UNREACHABLE_AFTER} consecutive gateway failures. Update the number.` },
+      { from: ["sending"] }
+    );
+    return "failed";
+  }
+
+  const result = await sendSms(msg.phone.numberE164, msg.messageContent, msg.callbackToken);
+  const now = new Date();
+  const attempts = msg.attempts + 1;
+
+  await prisma.deliveryEvent.create({
+    data: {
+      outboxId: id,
+      rawStatus: result.sandbox ? "sandbox_submitted" : result.status,
+      mappedStatus: result.successful ? "submitted" : "failed",
+      rawPayload: result.rawPayload as Prisma.InputJsonValue,
+    },
+  });
+
+  if (result.successful) {
+    await transitionOutbox(
+      prisma,
+      id,
+      "submitted",
+      { gatewayMsgId: result.gatewayMessageId || null, sentAt: now, attempts, failureReason: null },
+      { from: ["sending"] }
+    );
+    await prisma.participantPhone.update({
+      where: { id: msg.phone.id },
+      data: { failureCount: 0, lastSuccessAt: now },
+    });
+    return "submitted";
+  }
+
+  await prisma.participantPhone.update({
+    where: { id: msg.phone.id },
+    data: { failureCount: { increment: 1 } },
+  });
+
+  if (result.permanent || attempts >= MAX_SEND_ATTEMPTS) {
+    await transitionOutbox(prisma, id, "failed", { attempts, failureReason: result.errorMessage }, { from: ["sending"] });
+    return "failed";
+  }
+  await transitionOutbox(
+    prisma,
+    id,
+    "queued",
+    { attempts, scheduledAt: retryAt(attempts, now), failureReason: result.errorMessage, claimedAt: null },
+    { from: ["sending"] }
+  );
+  return "queued";
+}
+
+/** Claims a pending/queued message for this run. False if another run got it first. */
+async function claim(id: number): Promise<boolean> {
+  return transitionOutbox(prisma, id, "sending", { claimedAt: new Date() }, { from: ["pending", "queued"] });
+}
+
+/**
+ * Sends a single message immediately (manual SMS from the participant page).
+ */
+export async function sendOutboxNow(id: number) {
+  if (!(await claim(id))) return "cancelled" as const;
+  return deliverClaimed(id);
+}
+
+/**
+ * Drains due messages within a time budget.
+ *
+ * Safe under concurrency and re-entry: each message is claimed with a
+ * compare-and-set (pending|queued -> sending) before the gateway call, so the
+ * Vercel cron, an external trigger and the manual "Sync" button can overlap
+ * without double-sending. Runs that time out leave the rest for the next run.
+ */
+export async function dispatchPendingMessages(
+  opts: { asOf?: Date; budgetMs?: number; concurrency?: number; batchSize?: number } = {}
+): Promise<DispatchMessagesResult> {
+  const mode = smsMode();
+  const result: DispatchMessagesResult = {
+    mode,
+    sent: 0,
+    failed: 0,
+    retried: 0,
+    cancelled: 0,
+    staleRecovered: 0,
+    truncated: false,
   };
-}
+  if (mode === "disabled") return result;
 
-/**
- * Dispatches queued messages due for transmission to AfroMessage gateway.
- */
-export async function dispatchPendingMessages(asOf: Date = new Date()): Promise<DispatchMessagesResult> {
-  const pendingMessages = await prisma.outboxMessage.findMany({
-    where: {
-      status: { in: ["pending", "queued"] },
-      scheduledAt: { lte: asOf },
-    },
-    include: {
-      phone: true,
-      participant: true,
-    },
-    take: 50,
+  const started = Date.now();
+  const budgetMs = opts.budgetMs ?? 45_000;
+  const concurrency = opts.concurrency ?? 5;
+  const batchSize = opts.batchSize ?? 25;
+
+  // Messages claimed by a run that crashed or timed out mid-send. The gateway
+  // may or may not have accepted them, so they are NOT retried automatically
+  // (that could double-send); staff see them as failed and can resend manually.
+  const stale = await prisma.outboxMessage.updateMany({
+    where: { status: "sending", claimedAt: { lt: new Date(Date.now() - STALE_CLAIM_MINUTES * 60 * 1000) } },
+    data: { status: "failed", failureReason: "Send outcome unknown (dispatcher interrupted). Check the gateway log before resending." },
   });
+  result.staleRecovered = stale.count;
 
-  let sent = 0;
-  let failed = 0;
-  let retried = 0;
-
-  for (const outbox of pendingMessages) {
-    // Safety: Skip opted-out or loss
-    if (["opted_out", "loss"].includes(outbox.participant.status)) {
-      await prisma.outboxMessage.update({
-        where: { id: outbox.id },
-        data: {
-          status: "cancelled",
-          failureReason: "Participant opted out or had pregnancy loss.",
-        },
-      });
-      continue;
+  const seen = new Set<number>();
+  while (true) {
+    if (Date.now() - started > budgetMs) {
+      result.truncated = true;
+      break;
     }
-
-    const phone = outbox.phone;
-    if (!phone || !phone.numberE164) {
-      await prisma.outboxMessage.update({
-        where: { id: outbox.id },
-        data: {
-          status: "failed",
-          failureReason: "No valid E.164 phone number.",
-        },
-      });
-      failed++;
-      continue;
-    }
-
-    const result = await sendSms(phone.numberE164, outbox.messageContent, outbox.callbackToken);
-
-    // Record Delivery Event
-    await prisma.deliveryEvent.create({
-      data: {
-        outboxId: outbox.id,
-        rawStatus: result.status,
-        mappedStatus: result.status,
-        rawPayload: result.rawPayload as any,
+    const asOf = opts.asOf ?? new Date();
+    const due = await prisma.outboxMessage.findMany({
+      where: {
+        status: { in: ["pending", "queued"] },
+        scheduledAt: { lte: asOf },
+        id: { notIn: [...seen] },
       },
+      select: { id: true },
+      orderBy: [{ scheduledAt: "asc" }, { id: "asc" }],
+      take: batchSize,
     });
+    if (due.length === 0) break;
 
-    if (result.successful) {
-      await prisma.outboxMessage.update({
-        where: { id: outbox.id },
-        data: {
-          status: "submitted",
-          gatewayMsgId: result.gatewayMessageId,
-          sentAt: new Date(),
-          attempts: { increment: 1 },
-        },
-      });
-      sent++;
-    } else {
-      const newAttempts = outbox.attempts + 1;
-      await prisma.participantPhone.update({
-        where: { id: phone.id },
-        data: { failureCount: { increment: 1 } },
-      });
-
-      if (newAttempts < 3) {
-        // Exponential retry backoff: 15min, 45min
-        const delayMin = newAttempts * 15;
-        const nextTry = new Date(Date.now() + delayMin * 60000);
-
-        await prisma.outboxMessage.update({
-          where: { id: outbox.id },
-          data: {
-            status: "queued",
-            attempts: newAttempts,
-            scheduledAt: nextTry,
-            failureReason: result.errorMessage,
-          },
-        });
-        retried++;
-      } else {
-        await prisma.outboxMessage.update({
-          where: { id: outbox.id },
-          data: {
-            status: "failed",
-            attempts: newAttempts,
-            failureReason: result.errorMessage,
-          },
-        });
-        failed++;
+    const queue = due.map((d) => d.id);
+    queue.forEach((id) => seen.add(id));
+    const worker = async () => {
+      while (queue.length > 0) {
+        if (Date.now() - started > budgetMs) {
+          result.truncated = true;
+          return;
+        }
+        const id = queue.shift()!;
+        if (!(await claim(id))) continue;
+        const outcome = await deliverClaimed(id);
+        if (outcome === "submitted") result.sent++;
+        else if (outcome === "failed") result.failed++;
+        else if (outcome === "queued") result.retried++;
+        else result.cancelled++;
       }
-    }
+    };
+    await Promise.all(Array.from({ length: Math.min(concurrency, queue.length) }, worker));
   }
 
-  return { sent, failed, retried };
-}
-
-async function haltParticipantCommunications(
-  participantId: number,
-  targetStatus: "opted_out" | "loss",
-  cancelReason: string,
-  extraTx?: (tx: Parameters<Parameters<typeof prisma.$transaction>[0]>[0]) => Promise<void>
-): Promise<void> {
-  await prisma.$transaction(async (tx) => {
-    const participant = await tx.participant.findUnique({ where: { id: participantId } });
-    if (!participant) return;
-    if (participant.status === targetStatus) return; // Idempotent if already halted
-    assertParticipantTransition(participant.status, targetStatus);
-
-    await tx.participant.update({
-      where: { id: participantId },
-      data: { status: targetStatus },
-    });
-
-    if (extraTx) await extraTx(tx);
-
-    await tx.appointment.updateMany({
-      where: {
-        participantId,
-        status: { in: ["scheduled", "missed"] },
-      },
-      data: { status: "cancelled", notes: cancelReason },
-    });
-
-    await tx.outboxMessage.updateMany({
-      where: {
-        participantId,
-        status: { in: ["pending", "queued"] },
-      },
-      data: {
-        status: "cancelled",
-        failureReason: cancelReason,
-      },
-    });
-  });
-}
-
-/**
- * Halts all automated messages on Opt-Out atomically.
- */
-export async function processOptOut(
-  participantId: number,
-  source: string = "sms_reply",
-  reason?: string
-): Promise<void> {
-  await haltParticipantCommunications(
-    participantId,
-    "opted_out",
-    "Cancelled due to participant opt-out.",
-    async (tx) => {
-      await tx.optOut.create({
-        data: { participantId, source, reason },
-      });
-    }
-  );
-}
-
-/**
- * Halts all automated messages on sensitive pregnancy loss / neonatal mortality atomically.
- */
-export async function processPregnancyLoss(
-  participantId: number,
-  lossOutcome: string
-): Promise<void> {
-  await haltParticipantCommunications(
-    participantId,
-    "loss",
-    "Emergency halt due to pregnancy loss / neonatal mortality.",
-    async (tx) => {
-      const preg = await tx.pregnancy.findFirst({
-        where: { participantId },
-        orderBy: { id: "desc" },
-      });
-      if (preg) {
-        await tx.pregnancy.update({
-          where: { id: preg.id },
-          data: { outcome: lossOutcome },
-        });
-      }
-    }
-  );
+  return result;
 }

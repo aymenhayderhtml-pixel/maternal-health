@@ -7,6 +7,7 @@ import {
   gregorianToEthiopian,
 } from "@/lib/ethiopianCalendar";
 import { ParticipantWorkspace } from "./ParticipantWorkspace";
+import { effectiveAppointmentStatus } from "@/lib/domain/appointments";
 
 export const dynamic = "force-dynamic";
 
@@ -89,7 +90,7 @@ export default async function ParticipantShowPage({ params }: Props) {
         facilityName: participant.facility.name,
         phoneNumber: primaryPhone?.numberE164 || null,
         phoneOwner: primaryPhone?.ownerType || null,
-        consentActive: participant.status !== "opted_out",
+        consentActive: !["opted_out", "withdrawn", "loss"].includes(participant.status),
       }}
       pregnancy={
         pregnancy
@@ -158,7 +159,8 @@ export default async function ParticipantShowPage({ params }: Props) {
         id: a.id,
         kind: a.kind,
         scheduledFor: a.scheduledFor.toISOString(),
-        status: a.status,
+        status: effectiveAppointmentStatus(a),
+        contactNumber: a.contactNumber,
         recordedBy: a.recordedBy,
         notes: a.notes,
       }))}
